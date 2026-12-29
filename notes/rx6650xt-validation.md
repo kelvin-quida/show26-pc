@@ -13,13 +13,21 @@ Os testes do fix e os A/B na versão estável usaram o pacote `show26-pc-0.1.18.
 | Pacote e preparação | Controle | Resultado com o contorno |
 | --- | --- | --- |
 | v0.1.19-beta.2, camada Vulkan externa | A criação do pipeline afetado falhou no driver. | Com a otimização desativada para esse pipeline, a preparação de diagnóstico levou 116,7 s e compilou 593 módulos sem falhas. Uma execução posterior com a DLL final e cache reutilizado chegou ao tutorial offline. |
-| v0.1.19-beta.2, recompilação nativa com o cache anterior reaproveitado | A criação do pipeline era o ponto de falha observado com o runtime original. | A criação levou 1,780386 s. A preparação terminou em 109,4 s, com 203 módulos compilados, 390 restaurados e zero falhas. A execução chegou ao menu offline. |
+| v0.1.19-beta.2, recompilação nativa com o cache anterior reaproveitado | A criação do pipeline era o ponto de falha observado com o runtime original. | A criação levou 1,780386 s. A preparação terminou em 109,4 s, com 203 módulos compilados, 390 restaurados, 616 pipelines gráficos criados, dois reaproveitados, 82 de computação criados e zero falhas. A execução chegou ao menu offline. |
 | v0.1.18, configuração de cache anterior reproduzida em cópias independentes | O runtime distribuído e o recompilado sem o patch falharam no mesmo ponto. | O patch específico da placa e do driver permitiu criar o pipeline em 1,948028 s. |
 | v0.1.18, cache de pipelines do jogo vazio e cache do driver preservado | O runtime distribuído e o recompilado sem o patch falharam no mesmo ponto. | O mesmo patch específico permitiu criar o pipeline em 1,764678 s. A preparação terminou em 108,3 s, com 593 módulos e zero falhas. A execução chegou à tela de título. |
 | v0.1.18, limite genérico com cache do driver preservado | Sem o limite, a criação do pipeline afetado falhou. | Com o limite de 131.072 palavras, o pipeline afetado veio do cache. A preparação terminou em 12,1 s e o jogo chegou à tela de título em 109,1 s. |
 | v0.1.18, limite genérico com os caches do jogo e do driver para o título removidos antes de cada execução | A mesma compilação sem a variável de limite falhou ao criar o pipeline. | Com o limite de 131.072 palavras, o driver criou o pipeline em 3,295342 s. A preparação terminou em 114,4 s, com 593 módulos, 618 pipelines gráficos e 82 de computação, zero acertos de cache e zero falhas. O jogo chegou à tela de título em 246,6 s e entrou no menu. |
 
 As recompilações nativas dos A/B estáveis usaram WinLibs GCC 15.2.0 r7 e Clang 23.1.7. Elas foram executadas sem a camada Vulkan externa. O limite genérico desativava a otimização Vulkan para módulos de computação a partir do tamanho configurado. Os tempos refletem condições de cache diferentes.
+
+Identificadores SHA-256 recalculados a partir dos backups dos contornos anteriores:
+
+| Artefato | SHA-256 |
+| --- | --- |
+| Camada Vulkan externa `Show26Fix.dll` | `e2b0be9b35028842d1552bbe46a70eabf5c272169244878f692b6318dbc29f09` |
+| Módulo nativo com o contorno específico, v0.1.19-beta.2 | `0e0c6daaf6f406e476c611af39079cf45f9cb4e967ae122c76e2a63e755a0d24` |
+| Módulo nativo com o limite genérico, v0.1.18 | `39034484b2614be77709778fd2324bea9259769d33e434565dad8916030ef130` |
 
 ## Fix no lowering de VGPRs relativos
 
