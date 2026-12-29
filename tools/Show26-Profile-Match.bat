@@ -19,6 +19,10 @@ if not exist "%RUNNER%" (
     exit /b 1
 )
 
+if not defined SHOW26_PROFILE_RUN_DIR if exist "C:\Show26Build-909db9\show26\run\app-1080.exe" (
+    set "SHOW26_PROFILE_RUN_DIR=C:\Show26Build-909db9\show26\run"
+)
+
 "%PROFILE_PYTHON%" -B "%RUNNER%" %*
 set "RC=%ERRORLEVEL%"
 
