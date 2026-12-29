@@ -1,0 +1,684 @@
+diff --git a/core/kyty/graphics/guest_gpu/command_processor/idleFlush.h b/core/kyty/graphics/guest_gpu/command_processor/idleFlush.h
+index de8971d..dee00bf 100644
+--- a/core/kyty/graphics/guest_gpu/command_processor/idleFlush.h
++++ b/core/kyty/graphics/guest_gpu/command_processor/idleFlush.h
+@@ -4,10 +4,17 @@
+ 
+ namespace Libs::Graphics {
+ 
++inline constexpr uint32_t IdleFlushMinWork           = 64;
++inline constexpr uint32_t IdleFlushMinRenderingWork  = 128;
++inline constexpr uint64_t IdleFlushMinIntervalNs     = 1'000'000;
++inline constexpr uint64_t IdleFlushRefreshIntervalNs = 250'000;
++
+ [[nodiscard]] constexpr bool ShouldProbeIdle(uint64_t submitted, uint64_t current, uint64_t batch_tick,
+-                                             uint32_t batch_work, bool rendering = false) noexcept {
+-	const uint32_t min_work = rendering ? 16 : 8;
+-	return batch_work >= min_work && batch_tick == current && submitted + 1 == current;
++                                             uint32_t batch_work, bool rendering = false,
++                                             uint64_t since_last_submit_ns = IdleFlushMinIntervalNs) noexcept {
++	const uint32_t min_work = rendering ? IdleFlushMinRenderingWork : IdleFlushMinWork;
++	return batch_work >= min_work && batch_tick == current && submitted + 1 == current &&
++	       since_last_submit_ns >= IdleFlushMinIntervalNs;
+ }
+ 
+ } // namespace Libs::Graphics
+diff --git a/core/kyty/graphics/guest_gpu/graphicsRun.cpp b/core/kyty/graphics/guest_gpu/graphicsRun.cpp
+index 0e9289f..a73ab87 100644
+--- a/core/kyty/graphics/guest_gpu/graphicsRun.cpp
++++ b/core/kyty/graphics/guest_gpu/graphicsRun.cpp
+@@ -868,17 +868,19 @@ void CommandProcessor::Execute(GpuOperation& operation) {
+ 				scheduler.Flush();
+ 			} else if (submit_when_idle) {
+ 				const auto submitted = scheduler.SubmittedTick();
++				const auto now_ns    = Common::SteadyNs();
++				const auto last_ns   = scheduler.LastSubmitNs();
++				const auto elapsed   = (last_ns != 0 && now_ns >= last_ns) ? (now_ns - last_ns) : IdleFlushMinIntervalNs;
+ 				if (!ShouldProbeIdle(submitted, scheduler.CurrentTick(), cp.m_batch_tick, cp.m_batch_work,
+-				                     scheduler.Current().IsRendering())) {
++				                     scheduler.Current().IsRendering(), elapsed)) {
+ 					return;
+ 				}
+ 				auto& master = scheduler.GetMasterSemaphore();
+ 				bool  idle   = master.IsFree(submitted);
+ 				if (!idle) {
+-					static thread_local std::chrono::steady_clock::time_point last_refresh {};
+-					const auto now = std::chrono::steady_clock::now();
+-					if (now - last_refresh >= std::chrono::microseconds(25)) {
+-						last_refresh = now;
++					static thread_local uint64_t last_refresh_ns = 0;
++					if (now_ns - last_refresh_ns >= IdleFlushRefreshIntervalNs) {
++						last_refresh_ns = now_ns;
+ 						master.Refresh();
+ 						idle = master.IsFree(submitted);
+ 					}
+@@ -956,7 +958,7 @@ void CommandProcessor::BufferInit() {
+ }
+ 
+ void CommandProcessor::BufferFlush() {
+-	EmitCallback([this] { GetScheduler().Flush(); });
++	EmitCallback([this] { (void)GetScheduler().FlushIfNeeded(); });
+ }
+ 
+ void CommandProcessor::NoteRecordedWork() {
+@@ -970,9 +972,9 @@ void CommandProcessor::NoteRecordedWork() {
+ 
+ void CommandProcessor::BufferFlushIfBatchReady() {
+ 	EmitCallback([this] {
+-		constexpr uint32_t MinBatchWork = 64;
++		constexpr uint32_t MinBatchWork = 192;
+ 		if (GetScheduler().CurrentTick() == m_batch_tick && m_batch_work >= MinBatchWork) {
+-			GetScheduler().Flush();
++			(void)GetScheduler().FlushIfNeeded();
+ 		}
+ 	});
+ }
+@@ -1157,7 +1159,7 @@ void CommandProcessor::WriteReferenceClock(uint64_t dst_address, uint32_t num_by
+ #if defined(ANYPS5_KYTY)
+ 			s_deferred_labels.fetch_add(1, std::memory_order_relaxed);
+ #endif
+-			GetScheduler().DeferPriorityOperation(
++			GetScheduler().DeferPriorityOperationAfterRecordedWork(
+ 			    [this, address, num_bytes] {
+ 				    const auto value = Sync::ReadReferenceClock();
+ 				    m_renderer.WriteFromCompletion(address, &value, num_bytes);
+@@ -1167,7 +1169,7 @@ void CommandProcessor::WriteReferenceClock(uint64_t dst_address, uint32_t num_by
+ #endif
+ 			    },
+ 			    dst_address, num_bytes);
+-			GetScheduler().Flush();
++			(void)GetScheduler().FlushIfNeeded();
+ 			return;
+ 		}
+ 		const auto value = Sync::ReadReferenceClock();
+@@ -1612,6 +1614,25 @@ bool GuestGpu::OtherQueueWaitsOn(uint64_t address, uint64_t size) const {
+ 	return false;
+ }
+ 
++bool GuestGpu::HasReadySubmission() {
++	Common::LockGuard lock(m_queue_mutex);
++	if (m_stopping || !m_commands.empty() || m_submission_count == 0
++#if defined(ANYPS5_KYTY)
++	    || m_hold.load(std::memory_order_acquire)
++#endif
++	) {
++		return false;
++	}
++	for (uint32_t offset = 0; offset < QueueCount; offset++) {
++		const auto id = (m_next_queue + offset) % QueueCount;
++		if (!m_queues[id].empty() && !m_queues[id].front().blocked &&
++		    m_queues[id].front().type == SubmissionType::Commands) {
++			return true;
++		}
++	}
++	return false;
++}
++
+ bool GuestGpu::Process(Submission& submission) {
+ 	m_current_queue = submission.queue_id;
+ #if defined(ANYPS5_KYTY)
+@@ -1636,7 +1657,9 @@ bool GuestGpu::Process(Submission& submission) {
+ 			complete           = result == Pm4ProcessResult::Complete;
+ 			submission.yielded = result == Pm4ProcessResult::Yielded;
+ 			if (submission.execution.MadeProgress() && !submission.yielded) {
+-				cp.BufferFlush();
++				if (!complete || m_waiting_queues != 0 || !HasReadySubmission()) {
++					cp.BufferFlush();
++				}
+ 			}
+ #if defined(ANYPS5_KYTY)
+ 			if (submission.execution.MadeProgress()) {
+@@ -1661,14 +1684,14 @@ bool GuestGpu::Process(Submission& submission) {
+ 		case SubmissionType::SuspendPoint:
+ 			cp.RunGarbageCollector();
+ 			cp.EmitHostCommand([this, ready = m_suspend_point_ready] {
+-				m_renderer.GetCommandScheduler().DeferHostOperation([ready] { ready->release(); },
+-				                                                    true);
++				m_renderer.GetCommandScheduler().DeferHostOperationAfterRecordedWork(
++				    [ready] { ready->release(); }, true);
+ 			});
+ #if defined(ANYPS5_KYTY)
+ 			if (submission.frame_end) {
+ 				cp.EmitHostCommand([this, frame = m_frame_ready] {
+-					m_renderer.GetCommandScheduler().DeferHostOperation([frame] { frame->release(); },
+-					                                                    true);
++					m_renderer.GetCommandScheduler().DeferHostOperationAfterRecordedWork(
++					    [frame] { frame->release(); }, true);
+ 				});
+ 			}
+ #endif
+@@ -3198,10 +3221,10 @@ void CommandProcessor::ExecuteReleaseMem(uint32_t data_sel, bool interrupt, void
+ 				    std::max<uint64_t>(m_renderer.GetOcclusionQueries().LastPendingDumpTick(), 1),
+ 				    std::move(write_deferred), vaddr, size);
+ 			} else {
+-				GetScheduler().DeferPriorityOperation(std::move(write_deferred), vaddr, size);
++				GetScheduler().DeferPriorityOperationAfterRecordedWork(std::move(write_deferred), vaddr, size);
+ 			}
+ #else
+-			GetScheduler().DeferPriorityOperation(std::move(write_deferred), vaddr, size);
++			GetScheduler().DeferPriorityOperationAfterRecordedWork(std::move(write_deferred), vaddr, size);
+ #endif
+ 			if (interrupt) {
+ 				DeferEopInterrupt(interrupt_context_id);
+@@ -3272,7 +3295,7 @@ void CommandProcessor::WriteBackImages() {
+ 
+ void CommandProcessor::DeferEopInterrupt(uint32_t interrupt_context_id) {
+ 	(void)CurrentBuffer().Handle();
+-	GetScheduler().DeferHostOperation(
++	GetScheduler().DeferHostOperationAfterRecordedWork(
+ 	    [&renderer = m_renderer, event_id = m_interrupt_event_id, interrupt_context_id] {
+ 		    renderer.TriggerInterrupt(event_id, interrupt_context_id);
+ 	    },
+diff --git a/core/kyty/graphics/guest_gpu/graphicsRun.h b/core/kyty/graphics/guest_gpu/graphicsRun.h
+index b936c41..df205e0 100644
+--- a/core/kyty/graphics/guest_gpu/graphicsRun.h
++++ b/core/kyty/graphics/guest_gpu/graphicsRun.h
+@@ -113,6 +113,7 @@ private:
+ 	};
+ 
+ 	void              Enqueue(Submission submission);
++	[[nodiscard]] bool HasReadySubmission();
+ 	void              ProcessCommands();
+ 	void              ExecutionThread();
+ 	void              ResolveThread();
+diff --git a/core/kyty/graphics/host_gpu/renderer/cache/bufferCache.cpp b/core/kyty/graphics/host_gpu/renderer/cache/bufferCache.cpp
+index 63641cd..13a73b7 100644
+--- a/core/kyty/graphics/host_gpu/renderer/cache/bufferCache.cpp
++++ b/core/kyty/graphics/host_gpu/renderer/cache/bufferCache.cpp
+@@ -589,7 +589,10 @@ BufferCache::BufferCache(GraphicContext& graphics, CommandScheduler& scheduler,
+ 			    submit.AddWait(cache.m_copy_timeline, tick);
+ 		    }
+ 	    },
+-	    this);
++	    this,
++	    [](void* self) -> bool {
++		    return !static_cast<BufferCache*>(self)->m_mirror_dirty.empty();
++	    });
+ 	if (!m_graphics.CanReportMemoryUsage()) {
+ 		return;
+ 	}
+@@ -2838,14 +2841,17 @@ bool BufferCache::TakeFlushRequest() {
+ 		m_flush_deferred_tick = 0;
+ 		return false;
+ 	}
+-	const auto now = std::chrono::steady_clock::now();
+-	if (now - m_last_requested_flush < MinRequestedFlushInterval) {
++	const auto min_interval_ns = static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
++	    m_scheduler.IsRendering() ? MinRequestedRenderingFlushInterval : MinRequestedFlushInterval).count());
++	const auto now_ns  = Common::SteadyNs();
++	const auto last_ns = std::max(m_last_requested_flush_ns, m_scheduler.LastSubmitNs());
++	if (last_ns != 0 && now_ns >= last_ns && now_ns - last_ns < min_interval_ns) {
+ 		m_flush_deferred_tick = m_scheduler.CurrentTick();
+ 		return false;
+ 	}
+-	m_last_requested_flush = now;
+-	m_flush_requested      = false;
+-	m_flush_deferred_tick  = 0;
++	m_last_requested_flush_ns = now_ns;
++	m_flush_requested         = false;
++	m_flush_deferred_tick     = 0;
+ 	return true;
+ }
+ 
+diff --git a/core/kyty/graphics/host_gpu/renderer/cache/bufferCache.h b/core/kyty/graphics/host_gpu/renderer/cache/bufferCache.h
+index 57da412..49fe926 100644
+--- a/core/kyty/graphics/host_gpu/renderer/cache/bufferCache.h
++++ b/core/kyty/graphics/host_gpu/renderer/cache/bufferCache.h
+@@ -509,9 +509,10 @@ private:
+ 	uint64_t                  m_readback_count = 0;
+ 	uint64_t                  m_device_address_hot = 0;
+ 	bool                      m_flush_requested    = false;
+-	static constexpr std::chrono::microseconds MinRequestedFlushInterval {1000};
+-	std::chrono::steady_clock::time_point      m_last_requested_flush {};
+-	uint64_t                                   m_flush_deferred_tick = 0;
++	static constexpr std::chrono::microseconds MinRequestedFlushInterval {2500};
++	static constexpr std::chrono::microseconds MinRequestedRenderingFlushInterval {4000};
++	uint64_t                                   m_last_requested_flush_ns = 0;
++	uint64_t                                   m_flush_deferred_tick     = 0;
+ 	struct ReadbackQueue {
+ 		vk::CommandPool         pool    = nullptr;
+ 		vk::CommandBuffer       command = nullptr;
+diff --git a/core/kyty/graphics/host_gpu/renderer/commandScheduler.cpp b/core/kyty/graphics/host_gpu/renderer/commandScheduler.cpp
+index b89fb5c..855dfc1 100644
+--- a/core/kyty/graphics/host_gpu/renderer/commandScheduler.cpp
++++ b/core/kyty/graphics/host_gpu/renderer/commandScheduler.cpp
+@@ -200,11 +200,62 @@ void CommandScheduler::Flush(std::source_location where) {
+ 	Flush(submit, where);
+ }
+ 
++bool CommandScheduler::HasRecordedCommands() const noexcept {
++	if (!m_deferred) {
++		return true;
++	}
++	return m_stream.CommandCount() != m_submitted_commands ||
++	       m_command.IsRendering() || m_command.HasPendingShaderWrites();
++}
++
++bool CommandScheduler::HasPendingSubmitWork() const noexcept {
++	if (!m_deferred) {
++		return true;
++	}
++	if (HasRecordedCommands()) {
++		return true;
++	}
++	if (m_highest_deferred_tick.load(std::memory_order_acquire) >= CurrentTick()) {
++		return true;
++	}
++	if (m_has_replaced.load(std::memory_order_acquire)) {
++		return true;
++	}
++	if (m_has_pending_hook_work != nullptr && m_has_pending_hook_work(m_submit_hook_data)) {
++		return true;
++	}
++	return false;
++}
++
++uint64_t CommandScheduler::RecordedWorkTick() const noexcept {
++	const auto current = CurrentTick();
++	if (m_deferred && !HasRecordedCommands() && current > 1) {
++		return current - 1;
++	}
++	return current;
++}
++
++void CommandScheduler::NoteDeferredTick(uint64_t tick) noexcept {
++	auto highest = m_highest_deferred_tick.load(std::memory_order_relaxed);
++	while (highest < tick &&
++	       !m_highest_deferred_tick.compare_exchange_weak(highest, tick, std::memory_order_release,
++	                                                        std::memory_order_relaxed)) {
++	}
++}
++
+ void CommandScheduler::Flush(SubmitInfo& submit, std::source_location where) {
+ 	Submit(submit, where);
+ 	BeginNext();
+ }
+ 
++bool CommandScheduler::FlushIfNeeded(std::source_location where) {
++	if (!HasPendingSubmitWork()) {
++		return false;
++	}
++	Flush(where);
++	return true;
++}
++
+ void CommandScheduler::Finish(std::source_location where) {
+ 	VramStallScope trace("scheduler_finish", CurrentTick(), where);
+ 	CheckActive();
+@@ -308,6 +359,7 @@ void CommandScheduler::DeferPriorityOperationAfter(uint64_t tick, Common::Unique
+ 			}
+ 			tick = std::max(tick, m_priority_active_tick);
+ 			m_priority_operations.push({std::move(tracked), tick});
++			NoteDeferredTick(tick);
+ 			lock.unlock();
+ 			m_operation_available.notify_one();
+ 			return;
+@@ -317,6 +369,54 @@ void CommandScheduler::DeferPriorityOperationAfter(uint64_t tick, Common::Unique
+ }
+ #endif
+ 
++void CommandScheduler::DeferPriorityOperationAfterRecordedWork(
++    Common::UniqueFunction<void>&& operation, uint64_t address, uint64_t size) {
++	CheckActive();
++	auto tracked = TrackGuestOperation(std::move(operation), address, size);
++	auto tick    = RecordedWorkTick();
++	{
++		Common::UniqueLock lock(m_operation_mutex);
++		if (m_operation_state == OperationState::Open) {
++			if (!m_priority_operations.empty()) {
++				tick = std::max(tick, m_priority_operations.back().tick);
++			}
++			tick = std::max(tick, m_priority_active_tick);
++			m_priority_operations.push({std::move(tracked), tick});
++			NoteDeferredTick(tick);
++			lock.unlock();
++			m_operation_available.notify_one();
++			return;
++		}
++	}
++	QueuePriorityOperation(std::move(tracked));
++}
++
++void CommandScheduler::DeferHostOperationAfterRecordedWork(Common::UniqueFunction<void>&& operation,
++                                                           bool priority) {
++	if (!priority) {
++		QueueOperation(std::move(operation));
++		return;
++	}
++	CheckActive();
++	EXIT_IF(!operation);
++	auto tick = RecordedWorkTick();
++	{
++		Common::UniqueLock lock(m_operation_mutex);
++		if (m_operation_state == OperationState::Open) {
++			if (!m_priority_operations.empty()) {
++				tick = std::max(tick, m_priority_operations.back().tick);
++			}
++			tick = std::max(tick, m_priority_active_tick);
++			m_priority_operations.push({std::move(operation), tick});
++			NoteDeferredTick(tick);
++			lock.unlock();
++			m_operation_available.notify_one();
++			return;
++		}
++	}
++	QueuePriorityOperation(std::move(operation));
++}
++
+ void CommandScheduler::DeferHostOperation(Common::UniqueFunction<void>&& operation,
+                                           bool                           priority) {
+ 	if (priority) {
+@@ -355,6 +455,9 @@ void CommandScheduler::AssignReplaced() {
+ 	for (auto& free: m_replaced) {
+ 		m_pending_operations.push({std::move(free), tick});
+ 	}
++	if (!m_replaced.empty()) {
++		NoteDeferredTick(tick);
++	}
+ 	m_replaced.clear();
+ 	m_has_replaced.store(false, std::memory_order_release);
+ }
+@@ -398,6 +501,7 @@ void CommandScheduler::DeferFlipCompletion(Common::UniqueFunction<void>&& comple
+ 	});
+ 	Common::ScopedLock lock(m_flip_mutex);
+ 	m_flip_completions.push_back({std::move(complete), m_last_flip_tick, previous});
++	NoteDeferredTick(m_last_flip_tick);
+ 	m_flips_pending.store(true, std::memory_order_release);
+ }
+ 
+@@ -504,7 +608,9 @@ void CommandScheduler::QueueOperation(Common::UniqueFunction<void>&& operation)
+ 	EXIT_IF(!operation);
+ 	Common::UniqueLock lock(m_operation_mutex);
+ 	if (m_operation_state == OperationState::Open) {
+-		m_pending_operations.push({std::move(operation), CurrentTick()});
++		const auto tick = CurrentTick();
++		m_pending_operations.push({std::move(operation), tick});
++		NoteDeferredTick(tick);
+ 		if (m_pending_operations.size() == 1) {
+ 			m_pending_front_tick.store(m_pending_operations.front().tick,
+ 			                           std::memory_order_release);
+@@ -527,7 +633,9 @@ void CommandScheduler::QueuePriorityOperation(Common::UniqueFunction<void>&& ope
+ 	EXIT_IF(!operation);
+ 	Common::UniqueLock lock(m_operation_mutex);
+ 	if (m_operation_state == OperationState::Open) {
+-		m_priority_operations.push({std::move(operation), CurrentTick()});
++		const auto tick = CurrentTick();
++		m_priority_operations.push({std::move(operation), tick});
++		NoteDeferredTick(tick);
+ 		lock.unlock();
+ 		m_operation_available.notify_one();
+ 		return;
+@@ -654,6 +762,7 @@ uint64_t CommandScheduler::Submit(SubmitInfo submit, std::source_location where)
+ 	}
+ 
+ 	m_command.End();
++	m_last_submit_ns.store(Common::SteadyNs(), std::memory_order_relaxed);
+ 	const auto     tick = m_master.NextTick();
+ 	if (m_deferred) {
+ 		auto* recorded = m_stream.RecordSpecial<RecordedSubmit>(CommandStream::RecordKind::Submit);
+@@ -661,6 +770,7 @@ uint64_t CommandScheduler::Submit(SubmitInfo submit, std::source_location where)
+ 		recorded->tick = tick;
+ 		recorded->host_copies = m_host_copies != nullptr ? m_host_copies->Flush() : 0;
+ 		recorded->where       = where;
++		m_submitted_commands  = m_stream.CommandCount();
+ 		m_stream.Publish();
+ 		m_command.m_open = false;
+ 		return tick;
+diff --git a/core/kyty/graphics/host_gpu/renderer/commandScheduler.h b/core/kyty/graphics/host_gpu/renderer/commandScheduler.h
+index a4a8dd7..307a75c 100644
+--- a/core/kyty/graphics/host_gpu/renderer/commandScheduler.h
++++ b/core/kyty/graphics/host_gpu/renderer/commandScheduler.h
+@@ -38,6 +38,7 @@ public:
+ 	void           EndRendering() { m_command.EndRendering(); }
+ 	void           Flush(std::source_location where = std::source_location::current());
+ 	void           Flush(SubmitInfo& submit, std::source_location where = std::source_location::current());
++	bool           FlushIfNeeded(std::source_location where = std::source_location::current());
+ 	void           Finish(std::source_location where = std::source_location::current());
+ 	CommandBuffer& BeginCommand();
+ 	uint64_t       Submit(SubmitInfo submit = {}, std::source_location where = std::source_location::current());
+@@ -60,6 +61,10 @@ public:
+ 	                                                   uint64_t after);
+ #endif
+ 	void DeferHostOperation(Common::UniqueFunction<void>&& operation, bool priority = false);
++	void DeferPriorityOperationAfterRecordedWork(Common::UniqueFunction<void>&& operation,
++	                                             uint64_t address = 0, uint64_t size = UINT64_MAX);
++	void DeferHostOperationAfterRecordedWork(Common::UniqueFunction<void>&& operation,
++	                                         bool priority = true);
+ 	// Frees memory that was replaced. A draw or dispatch that is being prepared may hold it already, and it may be recorded
+ 	// in a later unit of work than the replacement: an upload that finds its ring full submits in between. So the free only
+ 	// gets its unit of work at the next BeginWork, when everything that could hold the memory has been recorded.
+@@ -81,6 +86,10 @@ public:
+ 	[[nodiscard]] bool Active() const noexcept { return m_command.m_registers != nullptr; }
+ 	void                           CheckActive() const;
+ 	CommandBuffer&                 Current();
++	[[nodiscard]] bool             HasRecordedCommands() const noexcept;
++	[[nodiscard]] bool             HasPendingSubmitWork() const noexcept;
++	[[nodiscard]] bool             IsRendering() const noexcept { return !m_command.IsInvalid() && m_command.IsRendering(); }
++	[[nodiscard]] uint64_t         LastSubmitNs() const noexcept { return m_last_submit_ns.load(std::memory_order_relaxed); }
+ 	[[nodiscard]] uint64_t         CurrentTick() const noexcept { return m_master.CurrentTick(); }
+ 	[[nodiscard]] bool             IsFree(uint64_t tick);
+ 	[[nodiscard]] MasterSemaphore& GetMasterSemaphore() noexcept { return m_master; }
+@@ -89,15 +98,19 @@ public:
+ 	[[nodiscard]] RenderContext&   Context() const noexcept { return m_context; }
+ 	[[nodiscard]] GraphicContext&  Graphics() const noexcept { return m_graphics; }
+ 	[[nodiscard]] HostCopyQueue* HostCopies() noexcept { return m_host_copies.get(); }
+-	using SubmitHook = void (*)(void* userdata, CommandBuffer& command, SubmitInfo& submit);
+-	void SetSubmitHook(SubmitHook hook, void* userdata) noexcept {
+-		m_submit_hook      = hook;
+-		m_submit_hook_data = userdata;
++	using SubmitHook        = void (*)(void* userdata, CommandBuffer& command, SubmitInfo& submit);
++	using PendingHookWorkFn = bool (*)(void* userdata);
++	void SetSubmitHook(SubmitHook hook, void* userdata, PendingHookWorkFn pending_work = nullptr) noexcept {
++		m_submit_hook           = hook;
++		m_submit_hook_data      = userdata;
++		m_has_pending_hook_work = pending_work;
+ 	}
+ 
+ private:
+ 	void QueueOperation(Common::UniqueFunction<void>&& operation);
+ 	void QueuePriorityOperation(Common::UniqueFunction<void>&& operation);
++	[[nodiscard]] uint64_t RecordedWorkTick() const noexcept;
++	void NoteDeferredTick(uint64_t tick) noexcept;
+ 	Common::UniqueFunction<void> TrackGuestOperation(Common::UniqueFunction<void>&& operation,
+ 	                                                 uint64_t address, uint64_t size);
+ 	Common::UniqueFunction<void> TrackGuestOperation(Common::UniqueFunction<void>&&                     operation,
+@@ -186,8 +199,12 @@ private:
+ 	std::vector<GuestWrite>      m_guest_writes KYTY_GUARDED_BY(m_guest_writes_mutex);
+ 	uint64_t                     m_next_guest_write KYTY_GUARDED_BY(m_guest_writes_mutex) = 0;
+ 	std::unique_ptr<HostCopyQueue> m_host_copies;
+-	SubmitHook                     m_submit_hook      = nullptr;
+-	void*                          m_submit_hook_data = nullptr;
++	uint64_t                       m_submitted_commands = 0;
++	std::atomic<uint64_t>          m_last_submit_ns {0};
++	std::atomic<uint64_t>          m_highest_deferred_tick {0};
++	SubmitHook                     m_submit_hook           = nullptr;
++	void*                          m_submit_hook_data      = nullptr;
++	PendingHookWorkFn              m_has_pending_hook_work = nullptr;
+ #if defined(ANYPS5_KYTY)
+ 	Common::AnnotatedMutex      m_flip_mutex;
+ 	std::condition_variable_any m_flip_changed;
+diff --git a/core/libs/prx/libSceAgcDriver/KytyShim/tests/CMakeLists.txt b/core/libs/prx/libSceAgcDriver/KytyShim/tests/CMakeLists.txt
+index 28e3298..e817fbf 100644
+--- a/core/libs/prx/libSceAgcDriver/KytyShim/tests/CMakeLists.txt
++++ b/core/libs/prx/libSceAgcDriver/KytyShim/tests/CMakeLists.txt
+@@ -191,6 +191,10 @@ if(NOT ANYPS5_KYTY_DLL AND (WIN32 OR CMAKE_SYSTEM_NAME STREQUAL "Linux"))
+     add_test(NAME kyty_shim_renderer_shutdown COMMAND kyty_shim_cross_queue_label_order_tests renderer-shutdown)
+     set_tests_properties(kyty_shim_renderer_shutdown PROPERTIES TIMEOUT 25 SKIP_RETURN_CODE 77
+             PASS_REGULAR_EXPRESSION "kyty_shim_renderer_shutdown: ok" FAIL_REGULAR_EXPRESSION "FAILED")
++    add_test(NAME kyty_shim_flush_coalescing COMMAND kyty_shim_cross_queue_label_order_tests flush-coalescing)
++    set_tests_properties(kyty_shim_flush_coalescing PROPERTIES TIMEOUT 25 SKIP_RETURN_CODE 77
++            ENVIRONMENT "KYTY_GPU_PIPELINE=1"
++            PASS_REGULAR_EXPRESSION "kyty_shim_flush_coalescing: ok" FAIL_REGULAR_EXPRESSION "FAILED")
+     foreach(blockedLabel IN ITEMS never in-time two-waits slow-gpu)
+         foreach(pipeline IN ITEMS 0 1)
+             set(blockedTest kyty_shim_blocked_shutdown_${blockedLabel}_pipeline_${pipeline})
+diff --git a/core/libs/prx/libSceAgcDriver/KytyShim/tests/CrossQueueLabelOrder.cpp b/core/libs/prx/libSceAgcDriver/KytyShim/tests/CrossQueueLabelOrder.cpp
+index 712eb77..5772d18 100644
+--- a/core/libs/prx/libSceAgcDriver/KytyShim/tests/CrossQueueLabelOrder.cpp
++++ b/core/libs/prx/libSceAgcDriver/KytyShim/tests/CrossQueueLabelOrder.cpp
+@@ -460,6 +460,93 @@ extern "C" int RunKytyRendererShutdownTest() {
+ 	return RunProbe("kyty_shim_renderer_shutdown", ProbeRendererShutdown);
+ }
+ 
++const char* ProbeFlushCoalescing(GraphicContext& graphics) {
++	RenderContext renderer(graphics);
++	CommandProcessor producer(renderer, 0);
++	producer.Reset();
++	auto& scheduler = renderer.GetCommandScheduler();
++	scheduler.Begin(producer.GetCtx(), producer.GetUcfg(), producer.GetShCtx());
++
++	// Drain initial BufferCache startup fills on tick 1.
++	scheduler.Flush();
++
++	const auto idle_tick = scheduler.CurrentTick();
++	if (scheduler.HasRecordedCommands()) {
++		return "scheduler reported recorded commands right after flush";
++	}
++	if (scheduler.HasPendingSubmitWork()) {
++		return "scheduler reported pending submit work right after flush";
++	}
++	if (scheduler.FlushIfNeeded()) {
++		return "FlushIfNeeded submitted when no work was pending";
++	}
++	if (scheduler.CurrentTick() != idle_tick) {
++		return "FlushIfNeeded advanced tick when returning false";
++	}
++
++	// Recording a command must make FlushIfNeeded submit once and update LastSubmitNs.
++	{
++		Buffer scratch(graphics, scheduler, MemoryUsage::Download, 0,
++		               vk::BufferUsageFlagBits::eTransferDst, 64);
++		scratch.Fill(0, 64, 0x55aa55aau);
++		if (!scheduler.HasRecordedCommands()) {
++			return "scheduler did not detect recorded Buffer::Fill command";
++		}
++		if (!scheduler.FlushIfNeeded()) {
++			return "FlushIfNeeded skipped submission after recording Buffer::Fill";
++		}
++		if (scheduler.CurrentTick() != idle_tick + 1) {
++			return "FlushIfNeeded did not advance tick by 1 after recorded work";
++		}
++		if (scheduler.LastSubmitNs() == 0) {
++			return "Submit did not record LastSubmitNs";
++		}
++		const auto after_work_tick = scheduler.CurrentTick();
++		if (scheduler.HasRecordedCommands() || scheduler.HasPendingSubmitWork()) {
++			return "scheduler still reported pending work immediately after FlushIfNeeded";
++		}
++		if (scheduler.FlushIfNeeded() || scheduler.CurrentTick() != after_work_tick) {
++			return "second FlushIfNeeded submitted an empty batch";
++		}
++
++		// Recorded-work-aware deferrals must attach to the already-submitted tick, avoiding signal-only submits.
++		std::atomic_bool host_ran {false};
++		std::atomic_bool prio_ran {false};
++		scheduler.DeferHostOperationAfterRecordedWork([&] { host_ran.store(true, std::memory_order_release); }, true);
++		scheduler.DeferPriorityOperationAfterRecordedWork([&] { prio_ran.store(true, std::memory_order_release); }, 0, 0);
++		if (scheduler.FlushIfNeeded()) {
++			return "FlushIfNeeded emitted a signal-only submit for *AfterRecordedWork deferrals";
++		}
++		if (scheduler.CurrentTick() != after_work_tick) {
++			return "FlushIfNeeded advanced tick for *AfterRecordedWork deferrals";
++		}
++		scheduler.DrainPriorityOperations();
++		if (!host_ran.load(std::memory_order_acquire) || !prio_ran.load(std::memory_order_acquire)) {
++			return "*AfterRecordedWork deferred callbacks did not execute";
++		}
++
++		// Strict DeferPriorityOperation tags CurrentTick(), so FlushIfNeeded must submit it.
++		std::atomic_bool strict_ran {false};
++		scheduler.DeferPriorityOperation([&] { strict_ran.store(true, std::memory_order_release); }, 0, 0);
++		if (!scheduler.HasPendingSubmitWork()) {
++			return "scheduler did not detect pending strict DeferPriorityOperation";
++		}
++		if (!scheduler.FlushIfNeeded()) {
++			return "FlushIfNeeded skipped submission for strict DeferPriorityOperation";
++		}
++		if (scheduler.CurrentTick() != after_work_tick + 1) {
++			return "FlushIfNeeded did not advance tick for strict DeferPriorityOperation";
++		}
++		scheduler.DrainPriorityOperations();
++		if (!strict_ran.load(std::memory_order_acquire)) {
++			return "strict DeferPriorityOperation callback did not execute";
++		}
++
++		scheduler.Finish();
++	}
++	return nullptr;
++}
++
+ extern "C" int RunKytyBlockedShutdownTest(const char* name) {
+ 	const std::string_view label(name);
+ 	if (label == "never") return RunProbe("kyty_shim_blocked_shutdown", ProbeBlockedShutdown<BlockedLabel::Never>);
+@@ -469,3 +556,7 @@ extern "C" int RunKytyBlockedShutdownTest(const char* name) {
+ 	std::fprintf(stderr, "kyty_shim_blocked_shutdown: FAILED: unknown case %s\n", name);
+ 	return 1;
+ }
++
++extern "C" int RunKytyFlushCoalescingTest() {
++	return RunProbe("kyty_shim_flush_coalescing", ProbeFlushCoalescing);
++}
+diff --git a/core/libs/prx/libSceAgcDriver/KytyShim/tests/CrossQueueLabelOrderMain.cpp b/core/libs/prx/libSceAgcDriver/KytyShim/tests/CrossQueueLabelOrderMain.cpp
+index 6dbe4d8..814fb7d 100644
+--- a/core/libs/prx/libSceAgcDriver/KytyShim/tests/CrossQueueLabelOrderMain.cpp
++++ b/core/libs/prx/libSceAgcDriver/KytyShim/tests/CrossQueueLabelOrderMain.cpp
+@@ -3,11 +3,15 @@
+ extern "C" int RunKytyCrossQueueLabelOrderTest(bool buffer_write_coverage);
+ extern "C" int RunKytyRendererShutdownTest();
+ extern "C" int RunKytyBlockedShutdownTest(const char* name);
++extern "C" int RunKytyFlushCoalescingTest();
+ 
+ int main(int argc, char** argv) {
+ 	if (argc == 2 && std::string_view(argv[1]) == "renderer-shutdown") {
+ 		return RunKytyRendererShutdownTest();
+ 	}
++	if (argc == 2 && std::string_view(argv[1]) == "flush-coalescing") {
++		return RunKytyFlushCoalescingTest();
++	}
+ 	if (argc == 3 && std::string_view(argv[1]) == "blocked-shutdown") {
+ 		return RunKytyBlockedShutdownTest(argv[2]);
+ 	}
+diff --git a/core/libs/prx/libSceAgcDriver/KytyShim/tests/IdleFlush.cpp b/core/libs/prx/libSceAgcDriver/KytyShim/tests/IdleFlush.cpp
+index 5351c36..c9c099c 100644
+--- a/core/libs/prx/libSceAgcDriver/KytyShim/tests/IdleFlush.cpp
++++ b/core/libs/prx/libSceAgcDriver/KytyShim/tests/IdleFlush.cpp
+@@ -1,23 +1,28 @@
+ #include "graphics/guest_gpu/command_processor/idleFlush.h"
+ 
++using Libs::Graphics::IdleFlushMinIntervalNs;
++using Libs::Graphics::IdleFlushMinRenderingWork;
++using Libs::Graphics::IdleFlushMinWork;
+ using Libs::Graphics::ShouldProbeIdle;
+ 
+ static_assert(!ShouldProbeIdle(0, 1, 1, 0));
+-static_assert(!ShouldProbeIdle(10, 11, 11, 7));
+-static_assert(ShouldProbeIdle(10, 11, 11, 8));
+-static_assert(ShouldProbeIdle(10, 11, 11, 9));
+-static_assert(!ShouldProbeIdle(10, 11, 11, 8, true));
+-static_assert(!ShouldProbeIdle(10, 11, 11, 15, true));
+-static_assert(ShouldProbeIdle(10, 11, 11, 16, true));
+-static_assert(!ShouldProbeIdle(11, 12, 11, 64, true));
+-static_assert(!ShouldProbeIdle(10, 12, 12, 64, true));
+-static_assert(!ShouldProbeIdle(11, 12, 11, 64));
+-static_assert(!ShouldProbeIdle(10, 12, 12, 64));
++static_assert(!ShouldProbeIdle(10, 11, 11, IdleFlushMinWork - 1));
++static_assert(ShouldProbeIdle(10, 11, 11, IdleFlushMinWork));
++static_assert(ShouldProbeIdle(10, 11, 11, IdleFlushMinWork + 1));
++static_assert(!ShouldProbeIdle(10, 11, 11, IdleFlushMinWork, true));
++static_assert(!ShouldProbeIdle(10, 11, 11, IdleFlushMinRenderingWork - 1, true));
++static_assert(ShouldProbeIdle(10, 11, 11, IdleFlushMinRenderingWork, true));
++static_assert(!ShouldProbeIdle(10, 11, 11, IdleFlushMinWork, false, IdleFlushMinIntervalNs - 1));
++static_assert(ShouldProbeIdle(10, 11, 11, IdleFlushMinWork, false, IdleFlushMinIntervalNs));
++static_assert(!ShouldProbeIdle(11, 12, 11, IdleFlushMinRenderingWork, true));
++static_assert(!ShouldProbeIdle(10, 12, 12, IdleFlushMinRenderingWork, true));
++static_assert(!ShouldProbeIdle(11, 12, 11, IdleFlushMinWork));
++static_assert(!ShouldProbeIdle(10, 12, 12, IdleFlushMinWork));
+ 
+ int main() {
+ 	uint64_t submitted = 0;
+ 	uint32_t work      = 0;
+-	for (int i = 0; i < 35; ++i) {
++	for (uint32_t i = 0; i < 4 * IdleFlushMinWork + 3; ++i) {
+ 		++work;
+ 		if (ShouldProbeIdle(submitted, submitted + 1, submitted + 1, work)) {
+ 			++submitted;
