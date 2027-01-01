@@ -1,0 +1,785 @@
+diff --git a/core/kyty/graphics/shader/recompiler/ir/ShaderIR.h b/core/kyty/graphics/shader/recompiler/ir/ShaderIR.h
+index 82d304d..d2b4694 100644
+--- a/core/kyty/graphics/shader/recompiler/ir/ShaderIR.h
++++ b/core/kyty/graphics/shader/recompiler/ir/ShaderIR.h
+@@ -163,6 +163,7 @@ inline constexpr uint32_t BufferStrideMask       = 0x3fffu;
+ inline constexpr uint32_t RuntimeBufferStride    = BufferStrideMask;
+ inline constexpr uint32_t StructuredBufferBounds = 1u << 21u;
+ inline constexpr uint32_t ExactBufferBounds      = 1u << 22u;
++inline constexpr uint32_t DynamicBufferBounds    = 1u << 23u;
+ [[nodiscard]] constexpr bool HasRuntimeStride(uint32_t packed_stride) {
+ 	return (packed_stride & BufferStrideMask) == RuntimeBufferStride;
+ }
+diff --git a/core/kyty/graphics/shader/recompiler/backend/spirv/spirvEmitterMemoryHelpers.cpp b/core/kyty/graphics/shader/recompiler/backend/spirv/spirvEmitterMemoryHelpers.cpp
+index 9537e57..bfa28e4 100644
+--- a/core/kyty/graphics/shader/recompiler/backend/spirv/spirvEmitterMemoryHelpers.cpp
++++ b/core/kyty/graphics/shader/recompiler/backend/spirv/spirvEmitterMemoryHelpers.cpp
+@@ -977,8 +977,10 @@ void EmitTableMode(EmitterState& state) {
+ 		                               Binary(state, spv::OpShiftLeftLogical, u64, base_high, ConstantU32(state, 32)));
+ 		state.table_lengths[i] = load(first + 2);
+ 		state.table_strides[i] = load(first + 4);
+-		if (i < 32 && ((plan.runtime_formats >> i) & 1u) != 0 &&
+-		    program.info.buffers[i].descriptor_format == Prospero::BufferFormat::kInvalid) {
++		const bool need_runtime_format = i < 32 && ((plan.runtime_formats >> i) & 1u) != 0 &&
++		                                 program.info.buffers[i].descriptor_format == Prospero::BufferFormat::kInvalid;
++		const bool need_dynamic_bounds = (program.info.buffers[i].packed_stride & IR::DynamicBufferBounds) != 0u;
++		if (need_runtime_format || need_dynamic_bounds) {
+ 			state.table_buffer_words[i] = load(first + 3);
+ 		}
+ 	}
+diff --git a/core/kyty/graphics/shader/recompiler/backend/spirv/spirvEmitterMemory.cpp b/core/kyty/graphics/shader/recompiler/backend/spirv/spirvEmitterMemory.cpp
+index 930e40f..edf395b 100644
+--- a/core/kyty/graphics/shader/recompiler/backend/spirv/spirvEmitterMemory.cpp
++++ b/core/kyty/graphics/shader/recompiler/backend/spirv/spirvEmitterMemory.cpp
+@@ -564,6 +564,57 @@ uint32_t BufferIndexInBounds(ValueEmitContext& ctx, const IR::Inst& inst,
+ 	const bool indexed = buffer.source < sources.size() &&
+ 	    sources[buffer.source].indirect_descriptor &&
+ 	    sources[buffer.source].indirect_descriptor->indexed;
++	const bool dynamic_bounds = state.program.table_mode && !structured &&
++	                            (buffer.packed_stride & IR::DynamicBufferBounds) != 0u &&
++	                            (buffer.packed_stride & (1u << 14u)) == 0u &&
++	                            mem.resource < state.table_buffer_words.size() &&
++	                            state.table_buffer_words[mem.resource] != 0u;
++	if (dynamic_bounds && !indexed) {
++		const auto stride          = BufferStrideValue(state, mem, buffer.packed_stride);
++		const auto arg_index       = ctx.Arg(inst, 1);
++		const auto original_offset = ctx.Arg(inst, 2);
++		const auto oob_bits        = Binary(state, spv::OpBitwiseAnd, TypeU32(state),
++		                                    state.table_buffer_words[mem.resource],
++		                                    ConstantU32(state, 3u << 28u));
++		const auto is_structured   = AndCondition(
++		    state,
++		    Binary(state, spv::OpIEqual, TypeBool(state), oob_bits, ConstantU32(state, 0u)),
++		    Binary(state, spv::OpINotEqual, TypeBool(state), stride, ConstantU32(state, 0u)));
++		return EmitValueOrDefaultIfCondition(
++		    state, is_structured, TypeBool(state), bound_raw(payload_in_bounds), [&]() {
++			    const auto bytes = Binary(state, spv::OpIMul, TypeU32(state), resource.length,
++			                              ConstantU32(state, resource.element_bits / 8u));
++			    const auto available = Binary(state, spv::OpISub, TypeU32(state), bytes, resource.byte_offset);
++			    const auto last_record = Binary(state, spv::OpUDiv, TypeU32(state),
++			        Binary(state, spv::OpISub, TypeU32(state), available, ConstantU32(state, 1u)),
++			        EmitUMax32(state, stride, ConstantU32(state, 1u)));
++			    auto index     = arg_index;
++			    auto in_bounds = payload_in_bounds;
++			    if ((buffer.packed_stride & (1u << 20u)) != 0u) {
++				    const auto original = index;
++				    index = Binary(state, spv::OpIAdd, TypeU32(state), index, BufferLane(state));
++				    in_bounds = AndCondition(state, in_bounds,
++				                             Binary(state, spv::OpUGreaterThanEqual, TypeBool(state), index, original));
++			    }
++			    const auto offset = mem.offset == 0u ? original_offset
++			        : Binary(state, spv::OpIAdd, TypeU32(state), original_offset,
++			                 ConstantU32(state, mem.offset));
++			    if (mem.offset != 0u)
++				    in_bounds = AndCondition(state, in_bounds,
++				                             Binary(state, spv::OpUGreaterThanEqual, TypeBool(state), offset, original_offset));
++			    in_bounds = AndCondition(state, in_bounds,
++			        AndCondition(state,
++			            Binary(state, spv::OpUGreaterThan, TypeBool(state), bytes, resource.byte_offset),
++			            Binary(state, spv::OpULessThanEqual, TypeBool(state), index, last_record)));
++			    const auto offset_in_bounds = payload_bytes == 0u
++			        ? Binary(state, spv::OpULessThan, TypeBool(state), offset, stride)
++			        : AndCondition(state,
++			            Binary(state, spv::OpUGreaterThanEqual, TypeBool(state), stride, payload_bytes),
++			            Binary(state, spv::OpULessThanEqual, TypeBool(state), offset,
++			                   Binary(state, spv::OpISub, TypeU32(state), stride, payload_bytes)));
++			    return AndCondition(state, in_bounds, offset_in_bounds);
++		    });
++	}
+ 	if (!structured && !indexed) return bound_raw(payload_in_bounds);
+ 	const auto stride = BufferStrideValue(state, mem, buffer.packed_stride);
+ 	const auto bytes = Binary(state, spv::OpIMul, TypeU32(state), resource.length,
+diff --git a/core/kyty/graphics/host_gpu/renderer/cache/textureCache.h b/core/kyty/graphics/host_gpu/renderer/cache/textureCache.h
+index 4c972ae..7a336d4 100644
+--- a/core/kyty/graphics/host_gpu/renderer/cache/textureCache.h
++++ b/core/kyty/graphics/host_gpu/renderer/cache/textureCache.h
+@@ -176,7 +176,7 @@ public:
+ 			ForgetSettledMetadata(vaddr, size);
+ 		}
+ 	}
+-	[[nodiscard]] bool IsSampledDepthCurrent(ImageId, const ImageDesc&, uint64_t) { return false; }
++	[[nodiscard]] bool IsSampledDepthCurrent(ImageId id, const ImageDesc& desc, uint64_t epoch);
+ 	[[nodiscard]] static bool ViewFitsImage(const ImageDesc&) { return true; }
+ 	void                      NoteMetaUse(uint64_t, uint32_t) {}
+ 	[[nodiscard]] bool IsSampledImageCurrent(ImageId id, const ImageDesc& desc);
+diff --git a/core/kyty/graphics/host_gpu/renderer/cache/textureCache.cpp b/core/kyty/graphics/host_gpu/renderer/cache/textureCache.cpp
+index c6b18e1..6369448 100644
+--- a/core/kyty/graphics/host_gpu/renderer/cache/textureCache.cpp
++++ b/core/kyty/graphics/host_gpu/renderer/cache/textureCache.cpp
+@@ -553,6 +553,41 @@ bool TextureCache::IsSampledImageCurrent(ImageId id, const ImageDesc& desc, bool
+ 	return true;
+ }
+ 
++bool TextureCache::IsSampledDepthCurrent(ImageId id, const ImageDesc& desc, uint64_t epoch) {
++	Common::ScopedLock lock {m_lock};
++	if (m_scheduler.Current().IsInvalid() || desc.type != BindingType::Texture ||
++	    desc.info.data.Empty() || desc.info.HasMetadata() || desc.info.HasStencil()) {
++		return false;
++	}
++	auto* image = m_slot_images.try_get(id);
++	if (image == nullptr || !image->registered || image->depth_id || image->binding.needs_rebind ||
++	    !image->info.IsDepth() || RefreshPending(*image)) {
++		return false;
++	}
++	if (image->info.metadata.kind != ImageMetadataKind::None &&
++	    image->info.metadata.kind != ImageMetadataKind::Htile) {
++		return false;
++	}
++	if (image->info.data.address != desc.info.data.address ||
++	    image->info.extent != desc.info.extent ||
++	    image->info.samples != desc.info.samples ||
++	    image->info.tile_mode != desc.info.tile_mode ||
++	    image->info.type != desc.info.type ||
++	    image->info.bytes_per_block != desc.info.bytes_per_block ||
++	    image->info.resources.levels < desc.info.resources.levels ||
++	    image->info.resources.layers < desc.info.resources.layers) {
++		return false;
++	}
++	if (DepthOverlapNeedsRecreate(desc.info, BindingType::Texture, *image)) {
++		return false;
++	}
++	if (ImageEpochInRegionUnlocked(desc.info.data.address, desc.info.data.size) > epoch) {
++		return false;
++	}
++	TouchImage(*image);
++	return true;
++}
++
+ bool TextureCache::ColorClearSettled(const ImageDesc& desc) {
+ 	const auto  range = desc.info.metadata.range;
+ 	const auto& view  = desc.view_info;
+diff --git a/core/kyty/graphics/host_gpu/renderer/render.h b/core/kyty/graphics/host_gpu/renderer/render.h
+index f39649a..9a8caa8 100644
+--- a/core/kyty/graphics/host_gpu/renderer/render.h
++++ b/core/kyty/graphics/host_gpu/renderer/render.h
+@@ -743,7 +743,7 @@ private:
+ 	                     uint64_t index_bytes, vk::IndexType index_type, const NativeXprDirectDraw* direct);
+ 	bool        TableContinue(CommandBuffer& buffer, std::span<const uint64_t> commands, uint64_t index_base,
+ 	                          uint64_t index_bytes, vk::IndexType index_type, const NativeXprDirectDraw* direct);
+-	TableResult TableDraw(CommandBuffer& buffer, TablePair& pair, TableVariant& variant,
++	TableResult TableDraw(CommandBuffer& buffer, TablePair& owner_pair, TablePair& pair, TableVariant& variant,
+ 	                      const NativeXprDrawState& draw_state, std::span<const uint64_t> commands,
+ 	                      uint64_t index_base, uint64_t index_bytes, vk::IndexType index_type,
+ 	                      const NativeXprDirectDraw* direct);
+diff --git a/core/kyty/graphics/host_gpu/renderer/tableXpr.inc b/core/kyty/graphics/host_gpu/renderer/tableXpr.inc
+index b6ac0bc..875bd26 100644
+--- a/core/kyty/graphics/host_gpu/renderer/tableXpr.inc
++++ b/core/kyty/graphics/host_gpu/renderer/tableXpr.inc
+@@ -21,7 +21,8 @@ TableDrawExportMapping(const GraphicContext& graphics, const HW::Context& ctx, u
+ 
+ bool TableBufferSpecialized(const ShaderRecompiler::IR::BufferResource&                 resource,
+                             const ShaderRecompiler::IR::ResourceSpecialization::Buffer& specialized,
+-                            const std::array<uint32_t, 4>& words4, bool runtime_format, bool vector_access) {
++                            const std::array<uint32_t, 4>& words4, bool runtime_format, bool vector_access,
++                            bool feeds_descriptors) {
+ 	runtime_format = runtime_format && specialized.descriptor_format == Prospero::BufferFormat::kInvalid;
+ 	ShaderBufferResource descriptor;
+ 	std::copy_n(words4.begin(), 4, descriptor.fields);
+@@ -42,19 +43,26 @@ bool TableBufferSpecialized(const ShaderRecompiler::IR::BufferResource&
+ 	const bool any_stride = !swizzle && (specialized.packed_stride & (1u << 14u)) == 0u &&
+ 	                        resource.indirect_root == ShaderRecompiler::IR::BufferResource::NoIndirectBuffer &&
+ 	                        resource.indirect_resources.empty();
+-	const auto stride_bits = any_stride ? ~0x3fffu : ~0u;
++	uint32_t ignore_bits = 0u;
++	if (any_stride) {
++		ignore_bits = 0x3fffu | ShaderRecompiler::IR::ExactBufferBounds;
++		if ((specialized.packed_stride & ShaderRecompiler::IR::DynamicBufferBounds) != 0u) {
++			ignore_bits |= ShaderRecompiler::IR::StructuredBufferBounds | ShaderRecompiler::IR::DynamicBufferBounds;
++		}
++	}
++	const auto stride_bits = ~ignore_bits;
+ 	return (packed_stride & stride_bits) == (specialized.packed_stride & stride_bits) &&
+ 	       (runtime_format ||
+ 	        ((resource.formatted ? descriptor.Format() : Prospero::BufferFormat::kInvalid) == specialized.descriptor_format &&
+ 	         (resource.formatted ? descriptor.DstSelXYZW() : DstSel(4, 5, 6, 7)) == specialized.descriptor_swizzle)) &&
+ 	       (vector_access && descriptor.OutOfBounds() == 0u && stride == 0u) == specialized.zero_stride_oob &&
+-	       (resource.scalar && descriptor.GetSize() == 0u) == specialized.scalar_empty;
++	       (resource.scalar && feeds_descriptors && descriptor.GetSize() == 0u) == specialized.scalar_empty;
+ }
+ 
+ const char* TableBufferSpecMismatchReason(const ShaderRecompiler::IR::BufferResource&                 resource,
+                                           const ShaderRecompiler::IR::ResourceSpecialization::Buffer& specialized,
+                                           const std::array<uint32_t, 4>& words4, bool runtime_format,
+-                                          bool vector_access) {
++                                          bool vector_access, bool feeds_descriptors) {
+ 	runtime_format = runtime_format && specialized.descriptor_format == Prospero::BufferFormat::kInvalid;
+ 	ShaderBufferResource descriptor;
+ 	std::copy_n(words4.begin(), 4, descriptor.fields);
+@@ -75,7 +83,14 @@ const char* TableBufferSpecMismatchReason(const ShaderRecompiler::IR::BufferReso
+ 	const bool any_stride = !swizzle && (specialized.packed_stride & (1u << 14u)) == 0u &&
+ 	                        resource.indirect_root == ShaderRecompiler::IR::BufferResource::NoIndirectBuffer &&
+ 	                        resource.indirect_resources.empty();
+-	const auto stride_bits = any_stride ? ~0x3fffu : ~0u;
++	uint32_t ignore_bits = 0u;
++	if (any_stride) {
++		ignore_bits = 0x3fffu | ShaderRecompiler::IR::ExactBufferBounds;
++		if ((specialized.packed_stride & ShaderRecompiler::IR::DynamicBufferBounds) != 0u) {
++			ignore_bits |= ShaderRecompiler::IR::StructuredBufferBounds | ShaderRecompiler::IR::DynamicBufferBounds;
++		}
++	}
++	const auto stride_bits = ~ignore_bits;
+ 	if ((packed_stride & stride_bits) != (specialized.packed_stride & stride_bits)) return "blocks: V# stride/oob";
+ 	if (!runtime_format &&
+ 	    ((resource.formatted ? descriptor.Format() : Prospero::BufferFormat::kInvalid) != specialized.descriptor_format ||
+@@ -83,7 +98,8 @@ const char* TableBufferSpecMismatchReason(const ShaderRecompiler::IR::BufferReso
+ 		return "blocks: V# format/swizzle";
+ 	if ((vector_access && descriptor.OutOfBounds() == 0u && stride == 0u) != specialized.zero_stride_oob)
+ 		return "blocks: V# zero_stride_oob";
+-	if ((resource.scalar && descriptor.GetSize() == 0u) != specialized.scalar_empty) return "blocks: V# scalar_empty";
++	if ((resource.scalar && feeds_descriptors && descriptor.GetSize() == 0u) != specialized.scalar_empty)
++		return "blocks: V# scalar_empty";
+ 	return "blocks: V# spec other";
+ }
+ 
+@@ -200,6 +216,7 @@ struct RenderExecutor::TableVariant {
+ 	uint32_t                       colors         = 0;
+ 	bool                           has_depth      = false;
+ 	bool                           has_stencil    = false;
++	TablePair*                     alt_pair       = nullptr;
+ 	TableVertexLayout              vertex_layout {};
+ 	std::array<Prospero::ColorComponentMapping, RENDER_COLOR_ATTACHMENTS_MAX> mapping {};
+ };
+@@ -328,6 +345,8 @@ struct RenderExecutor::TablePair {
+ 	const std::byte*                packed_at    = nullptr;
+ 	uint32_t                        packed_bytes = 0;
+ 	std::vector<TableVariant>                                   variants;
++	std::vector<std::unique_ptr<TablePair>>                     alt_pairs;
++	static constexpr size_t                                     MaxAltPairs = 8;
+ 	uint32_t                                                    variant_hint = 0;
+ 	uint64_t                                                    store_frame = 0, store_state = 0;
+ 	std::unordered_map<uint64_t, std::unique_ptr<TableImageSet>, HashedKey> sets;
+@@ -479,6 +498,12 @@ void RenderExecutor::TableReset(TablePair& pair) {
+ 	auto& table = *m_table_xpr;
+ 	EXIT_IF(Role() != 0);
+ 	++table.memo_epoch;
++	for (auto& alt: pair.alt_pairs) {
++		if (alt->scout_version != 0) Scout::Retire(TableScoutHash(*alt), alt->scout_version);
++		for (auto& [words, set]: alt->sets) NativeXprRetireSet(set->pool, set->set);
++		if (table.store == alt.get()) table.store = nullptr;
++		if (table.last_pair == alt.get()) table.last_pair = nullptr;
++	}
+ 	for (auto& [words, set]: pair.sets) NativeXprRetireSet(set->pool, set->set);
+ 	if (table.store == &pair) table.store = nullptr;
+ 	if (table.last_pair == &pair) table.last_pair = nullptr;
+@@ -497,12 +522,19 @@ void RenderExecutor::TableForgetStates() {
+ 	table->last_state = nullptr;
+ 	table->last_set   = nullptr;
+ 	++table->epoch;
+-	for (auto& [key, pair]: table->pairs)
++	for (auto& [key, pair]: table->pairs) {
+ 		for (auto& [words, set]: pair.sets)
+ 			if (set->transit_state != nullptr) {
+-				set->transit_state   = nullptr;
+-				set->transit_epoch   = UINT64_MAX;
++				set->transit_state = nullptr;
++				set->transit_epoch = UINT64_MAX;
+ 			}
++		for (auto& alt: pair.alt_pairs)
++			for (auto& [words, set]: alt->sets)
++				if (set->transit_state != nullptr) {
++					set->transit_state = nullptr;
++					set->transit_epoch = UINT64_MAX;
++				}
++	}
+ }
+ 
+ void RenderExecutor::TableSweepPairs() {
+@@ -523,6 +555,10 @@ void RenderExecutor::TableSweepPairs() {
+ 		auto& pair = item.second;
+ 		if (pair.used_frame + TableXpr::PairKeepFrames >= frame || pair.waiting) return false;
+ 		if (pair.scout_version != 0) Scout::Retire(TableScoutHash(pair), pair.scout_version);
++		for (auto& alt: pair.alt_pairs) {
++			if (alt->scout_version != 0) Scout::Retire(TableScoutHash(*alt), alt->scout_version);
++			for (auto& [words, set]: alt->sets) NativeXprRetireSet(set->pool, set->set);
++		}
+ 		for (auto& [words, set]: pair.sets) NativeXprRetireSet(set->pool, set->set);
+ 		return true;
+ 	});
+@@ -865,19 +901,22 @@ RenderExecutor::TableResult RenderExecutor::TableTry(CommandBuffer& buffer, std:
+ 			}
+ 			if (!differs && memo_variant.state == variant_key && memo_variant.pipeline != nullptr &&
+ 			    !memo_variant.refused) {
+-				const auto& memo_state = *entry.state;
+-				pair.variant_hint      = entry.variant;
+-				TablePrefetchArrays(pair, pair.LastSet(Role()));
+-				if (!NativeXprTargetsCurrent(memo_state))
+-					return LiveCounters::Add(LiveCounters::TableStoreTargets), request_store();
+-				LiveCounters::Add(LiveCounters::TableMemoHits);
+-				table.memo_set     = entry.set;
+-				table.memo_verify  = verify;
+-				const auto result  = TableDraw(buffer, pair, memo_variant, memo_state, commands, index_base, index_bytes,
+-				                               index_type, direct);
+-				table.memo_set     = nullptr;
+-				table.memo_verify  = false;
+-				return result;
++				auto& draw_pair = memo_variant.alt_pair != nullptr ? *memo_variant.alt_pair : pair;
++				if (!draw_pair.respecialize && !draw_pair.refused && draw_pair.programs[0] != nullptr) {
++					const auto& memo_state = *entry.state;
++					pair.variant_hint      = entry.variant;
++					TablePrefetchArrays(draw_pair, draw_pair.LastSet(Role()));
++					if (!NativeXprTargetsCurrent(memo_state))
++						return LiveCounters::Add(LiveCounters::TableStoreTargets), request_store();
++					LiveCounters::Add(LiveCounters::TableMemoHits);
++					table.memo_set    = entry.set;
++					table.memo_verify = verify;
++					const auto result = TableDraw(buffer, pair, draw_pair, memo_variant, memo_state, commands,
++					                              index_base, index_bytes, index_type, direct);
++					table.memo_set    = nullptr;
++					table.memo_verify = false;
++					return result;
++				}
+ 			}
+ 		}
+ 	}
+@@ -886,9 +925,23 @@ RenderExecutor::TableResult RenderExecutor::TableTry(CommandBuffer& buffer, std:
+ 	                          : std::ranges::find(pair.variants, variant_key, &TableXpr::Variant::state);
+ 	if (variant != pair.variants.end()) pair.variant_hint = static_cast<uint32_t>(variant - pair.variants.begin());
+ 	if (variant != pair.variants.end() && variant->refused) return Spec::Refuse("table: variant refused"), TableResult::Native;
+-	if (pair.programs[0] == nullptr || variant == pair.variants.end() || variant->pipeline == nullptr) {
+-		Spec::Refuse(pair.programs[0] == nullptr ? (pair.pending ? "wait: programs pending" : "wait: no programs")
++	TablePair& draw_pair =
++	    (variant != pair.variants.end() && variant->alt_pair != nullptr) ? *variant->alt_pair : pair;
++	if (draw_pair.respecialize) {
++		if (Role() != 0) return Spec::Refuse("table: shaders changed"), TableResult::Native;
++		const auto write = CatalogWrite();
++		Spec::Refuse("reset: respecialize");
++		TableReset(pair);
++		return request_store();
++	}
++	if (draw_pair.refused) {
++		if (Role() == 0 && variant != pair.variants.end()) variant->refused = true;
++		return Spec::Refuse("table: variant refused"), TableResult::Native;
++	}
++	if (draw_pair.programs[0] == nullptr || variant == pair.variants.end() || variant->pipeline == nullptr) {
++		Spec::Refuse(draw_pair.programs[0] == nullptr ? (draw_pair.pending ? "wait: programs pending" : "wait: no programs")
+ 		             : variant == pair.variants.end() ? "wait: no variant" : "wait: pipeline null");
++		if (draw_pair.waiting && !pair.waiting) pair.waiting = draw_pair.waiting;
+ 		return LiveCounters::Add(LiveCounters::TableStoreVariant), request_store();
+ 	}
+ 	if (cache.last_state == nullptr || cache.last_state_key != cache.state_key) {
+@@ -899,9 +952,10 @@ RenderExecutor::TableResult RenderExecutor::TableTry(CommandBuffer& buffer, std:
+ 		cache.last_state     = state_it->second.get();
+ 	}
+ 	const auto& draw_state = *cache.last_state;
+-	TablePrefetchArrays(pair, pair.LastSet(Role()));
++	TablePrefetchArrays(draw_pair, draw_pair.LastSet(Role()));
+ 	if (!NativeXprTargetsCurrent(draw_state)) return LiveCounters::Add(LiveCounters::TableStoreTargets), request_store();
+-	const auto result = TableDraw(buffer, pair, *variant, draw_state, commands, index_base, index_bytes, index_type, direct);
++	const auto result =
++	    TableDraw(buffer, pair, draw_pair, *variant, draw_state, commands, index_base, index_bytes, index_type, direct);
+ 	if (memo && result == TableResult::Drawn)
+ 		table.MemoAt(&pair, variant_key) = {&pair, variant_key, table.memo_epoch, &draw_state,
+ 		                                    const_cast<TableImageSet*>(table.last_set),
+@@ -922,14 +976,18 @@ bool RenderExecutor::TableContinue(CommandBuffer& buffer, std::span<const uint64
+ 	if (table.last_pair->start_instance != TableStartInstance(buffer.GetShaders().GetVs()))
+ 		return Spec::Refuse(g_table_offsets_key < 0 || table.last_pair->start_instance < 0 ? "continue: direct/indirect switch"
+ 		                                                                                   : "continue: other offsets"), false;
+-	auto&       variant = table.last_pair->variants[table.last_variant];
++	auto&       owner     = *table.last_pair;
++	auto&       variant   = owner.variants[table.last_variant];
++	auto&       draw_pair = variant.alt_pair != nullptr ? *variant.alt_pair : owner;
++	if (draw_pair.respecialize || draw_pair.refused || draw_pair.programs[0] == nullptr)
++		return Spec::Refuse("continue: shader map generation"), false;
+ 	const auto& emit    = m_native_xpr->emit;
+ 	if (emit.generation != m_context.GetCommandScheduler().GetDynamicState().Generation())
+ 		return Spec::Refuse("continue: emit generation"), false;
+ 	if (table.last_state == nullptr || emit.state != table.last_state) return Spec::Refuse("continue: emit state"), false;
+ 	if (emit.pipeline != variant.pipeline) return Spec::Refuse("continue: emit pipeline"), false;
+ 	if (!NativeXprTargetsCurrent(*table.last_state)) return Spec::Refuse("continue: targets"), false;
+-	if (TableDraw(buffer, *table.last_pair, variant, *table.last_state, commands, index_base, index_bytes, index_type,
++	if (TableDraw(buffer, owner, draw_pair, variant, *table.last_state, commands, index_base, index_bytes, index_type,
+ 	              direct) != TableResult::Drawn)
+ 		return Spec::Refuse("continue: draw refused"), false;
+ 	LiveCounters::Add(LiveCounters::TableContinued, std::max<size_t>(commands.size(), 1));
+@@ -1156,7 +1214,7 @@ bool RenderExecutor::TableValidateSet(TableImageSet& set) {
+ 	auto&      textures   = m_context.GetTextureCache();
+ 	const auto frame      = m_context.FrameNumber();
+ 	const auto resolution = textures.ResolutionEpoch();
+-	if (set.bda_generation != BufferCache::BdaTableGeneration()) return false;
++	if (set.bda_generation != BufferCache::BdaTableGeneration()) return Spec::Refuse("setval: bda"), false;
+ 	if (Role() != 0) {
+ 		auto& mine = set.ResolutionEpoch(Role());
+ 		mine        = std::max(mine, set.RoleZeroEpoch());
+@@ -1185,7 +1243,7 @@ bool RenderExecutor::TableValidateSet(TableImageSet& set) {
+ 		for (const auto& dep: set.images) textures.m_slot_images.prefetch(dep.id);
+ 	for (auto& dep: set.images) {
+ 		auto* image = textures.m_slot_images.try_get(dep.id);
+-		if (image == nullptr || image->serial != dep.serial) return false;
++		if (image == nullptr || image->serial != dep.serial) return Spec::Refuse("setval: serial"), false;
+ 		const bool meta_ok = dep.target || dep.desc.info.metadata.kind != ImageMetadataKind::Dcc ||
+ 		                     dep.clear_memo == textures.ColorClearEpoch();
+ 		const bool held = !full && dep.proven && meta_ok && TableValidity(*image) == dep.validity &&
+@@ -1194,19 +1252,20 @@ bool RenderExecutor::TableValidateSet(TableImageSet& set) {
+ 		if (held) {
+ 			Common::ScopedLock lock {textures.m_lock};
+ 			auto* live = textures.m_slot_images.try_get(dep.id);
+-			if (live == nullptr || live->serial != dep.serial || !live->registered) return false;
++			if (live == nullptr || live->serial != dep.serial || !live->registered) return Spec::Refuse("setval: held"), false;
+ 			textures.TouchImage(*live);
+ 			continue;
+ 		}
+ 		if (TableRefreshPending(*image, dep.desc)) {
+ 			if (Spec::Current() != nullptr) return Spec::Refuse("texture upload"), false;
+-			if (!image->registered || image->depth_id || image->binding.needs_rebind) return false;
++			if (!image->registered || image->depth_id || image->binding.needs_rebind) return Spec::Refuse("setval: refresh"), false;
+ 			(void)textures.FindTexture(dep.id, dep.desc);
+ 			image = textures.m_slot_images.try_get(dep.id);
+-			if (image == nullptr || image->serial != dep.serial || TableRefreshPending(*image, dep.desc)) return false;
++			if (image == nullptr || image->serial != dep.serial || TableRefreshPending(*image, dep.desc))
++				return Spec::Refuse("setval: refresh"), false;
+ 		}
+ 		if (dep.target) {
+-			if (!image->registered || image->binding.needs_rebind) return false;
++			if (!image->registered || image->binding.needs_rebind) return Spec::Refuse("setval: target"), false;
+ 			(void)textures.GetImage(dep.id);
+ 			if (own) {
+ 				dep.proven   = true;
+@@ -1234,7 +1293,7 @@ bool RenderExecutor::TableValidateSet(TableImageSet& set) {
+ 					image = textures.m_slot_images.try_get(dep.id);
+ 					if (image == nullptr || image->serial != dep.serial || !image->registered ||
+ 					    image->depth_id || image->binding.needs_rebind) {
+-						return false;
++						return Spec::Refuse("setval: other"), false;
+ 					}
+ 					clear_epoch = textures.ColorClearEpoch();
+ 					sampled     = textures.IsSampledImageCurrent(dep.id, dep.desc, true);
+@@ -1253,7 +1312,11 @@ bool RenderExecutor::TableValidateSet(TableImageSet& set) {
+ 			}
+ 		}
+ 		if (!current) {
+-			return false;
++			if (dep.desc.info.IsDepth() || (image != nullptr && image->info.IsDepth()))
++				return Spec::Refuse("setval: depth"), false;
++			if (dep.desc.info.metadata.kind == ImageMetadataKind::Dcc)
++				return Spec::Refuse("setval: dcc"), false;
++			return Spec::Refuse("setval: other"), false;
+ 		}
+ 		if (own) {
+ 			if (sampled && dep.desc.info.metadata.kind == ImageMetadataKind::Dcc) {
+@@ -1473,19 +1536,27 @@ RenderExecutor::TableImageSet* RenderExecutor::TableSet(CommandBuffer& buffer, T
+ 	if (!TableValidateSet(*set)) {
+ 		Spec::Refuse("set: validation failed");
+ 		if (Spec::Current() != nullptr) return Spec::Refuse("table: set validation"), nullptr;
+-		const auto write = CatalogWrite();
+-		if (table.last_set == set) table.last_set = nullptr;
+-		pair.ClearSets();
+-		++table.epoch;
+-		const auto found = pair.sets.find(XXH3_64bits(set->words.data(), set->words.size() * sizeof(uint32_t)));
+-		NativeXprRetireSet(set->pool, set->set);
+-		if (found != pair.sets.end() && found->second.get() == set) pair.sets.erase(found);
+-		return nullptr;
++		{
++			const auto write = CatalogWrite();
++			if (table.last_set == set) table.last_set = nullptr;
++			pair.ClearSets();
++			++table.epoch;
++			const auto found = pair.sets.find(XXH3_64bits(set->words.data(), set->words.size() * sizeof(uint32_t)));
++			NativeXprRetireSet(set->pool, set->set);
++			if (found != pair.sets.end() && found->second.get() == set) pair.sets.erase(found);
++		}
++		set = TableResolveSet(buffer, pair, variant, draw_state, words);
++		pair.LastSet(Role()) = set;
++		if (set == nullptr) return Spec::Refuse("set: none resolved"), nullptr;
++		set->used_frame.store(frame, std::memory_order_relaxed);
++		if (set->refused)
++			return LiveCounters::Add(LiveCounters::TableRefusedSets), Spec::Refuse("table: refused set"), nullptr;
++		Spec::Refuse("set: re-resolved");
+ 	}
+ 	if (Role() == 0 && frame >= table.collected + 60) {
+ 		const auto write = CatalogWrite();
+ 		table.collected  = frame;
+-		for (auto& [key, held]: table.pairs)
++		for (auto& [key, held]: table.pairs) {
+ 			std::erase_if(held.sets, [&](auto& item) {
+ 				if (item.second->used_frame.load(std::memory_order_relaxed) + 60 >= frame) return false;
+ 				held.ClearSets();
+@@ -1494,6 +1565,17 @@ RenderExecutor::TableImageSet* RenderExecutor::TableSet(CommandBuffer& buffer, T
+ 				NativeXprRetireSet(item.second->pool, item.second->set);
+ 				return true;
+ 			});
++			for (auto& alt: held.alt_pairs) {
++				std::erase_if(alt->sets, [&](auto& item) {
++					if (item.second->used_frame.load(std::memory_order_relaxed) + 60 >= frame) return false;
++					alt->ClearSets();
++					if (table.last_set == item.second.get()) table.last_set = nullptr;
++					++table.epoch;
++					NativeXprRetireSet(item.second->pool, item.second->set);
++					return true;
++				});
++			}
++		}
+ 	}
+ 	return set;
+ }
+@@ -1611,7 +1693,9 @@ bool RenderExecutor::TableBlocks(TablePair& pair, std::array<std::span<const uin
+ 		       TableBufferSpecialized(resources[i], specified[i], words4,
+ 		                              i < 32 && ((pair.programs[st]->table_plan.runtime_formats >> i) & 1u) != 0,
+ 		                              i < pair.plans[st]->buffer_vector_access.size() &&
+-		                                  pair.plans[st]->buffer_vector_access[i] != 0u);
++		                                  pair.plans[st]->buffer_vector_access[i] != 0u,
++		                              i < pair.plans[st]->buffer_feeds_descriptors.size() &&
++		                                  pair.plans[st]->buffer_feeds_descriptors[i] != 0u);
+ 	};
+ 	if (table.gathered != &pair) TableGather(pair, user_data);
+ 	table.gathered = nullptr;
+@@ -1639,7 +1723,9 @@ bool RenderExecutor::TableBlocks(TablePair& pair, std::array<std::span<const uin
+ 				                                  resources[i], specified[i], words4,
+ 				                                  i < 32 && ((plan.runtime_formats >> i) & 1u) != 0,
+ 				                                  i < pair.plans[st]->buffer_vector_access.size() &&
+-				                                      pair.plans[st]->buffer_vector_access[i] != 0u)
++				                                      pair.plans[st]->buffer_vector_access[i] != 0u,
++				                                  i < pair.plans[st]->buffer_feeds_descriptors.size() &&
++				                                      pair.plans[st]->buffer_feeds_descriptors[i] != 0u)
+ 				                            : "blocks: V# spec other";
+ 				Spec::Refuse(reason);
+ 				return Spec::Refuse("blocks: another V# specialization"), false;
+@@ -2038,8 +2124,8 @@ static void TableScoutApply(Table& table, const Pair& pair, const Scout::Ticket&
+ 	table.gathered = &pair;
+ }
+ 
+-RenderExecutor::TableResult RenderExecutor::TableDraw(CommandBuffer& buffer, TablePair& pair, TableVariant& variant,
+-                                                      const NativeXprDrawState& draw_state,
++RenderExecutor::TableResult RenderExecutor::TableDraw(CommandBuffer& buffer, TablePair& owner_pair, TablePair& pair,
++                                                      TableVariant& variant, const NativeXprDrawState& draw_state,
+                                                       std::span<const uint64_t> commands, uint64_t index_base,
+                                                       uint64_t index_bytes, vk::IndexType index_type,
+                                                       const NativeXprDirectDraw* direct) {
+@@ -2405,8 +2491,8 @@ RenderExecutor::TableResult RenderExecutor::TableDraw(CommandBuffer& buffer, Tab
+ 		emit.index_bytes = index_bytes;
+ 		emit.index_type  = index_type;
+ 	}
+-	table.last_pair    = &pair;
+-	table.last_variant = static_cast<size_t>(&variant - pair.variants.data());
++	table.last_pair    = &owner_pair;
++	table.last_variant = static_cast<size_t>(&variant - owner_pair.variants.data());
+ 	table.last_state   = &draw_state;
+ 	table.last_set     = set;
+ 	table.images_epoch = texture_cache.ImagesEpoch();
+@@ -2630,7 +2716,17 @@ void RenderExecutor::TableStore(CommandBuffer& buffer, const DrawRenderState& st
+ 	    key.data(), key.size() * sizeof(uint32_t),
+ 	    state.vertex_info[0].stage.module->info.shader_hash * 31u +
+ 	        (state.ps_active ? state.ps_input_info.stage.module->info.shader_hash : 0u));
+-	if (pair->programs[0] == nullptr) {
++	const auto init_pair = [&](TablePair& dst, bool is_alt) -> bool {
++		const auto refuse_dst = [&](const char* reason, const char* cause) {
++			static std::atomic<uint32_t> reports {0};
++			if (reports.fetch_add(1, std::memory_order_relaxed) < 64)
++				std::printf("Table: VS 0x%llx PS 0x%llx%s refused: %s\n", static_cast<unsigned long long>(dst.vs),
++				            static_cast<unsigned long long>(dst.ps), is_alt ? " (alt)" : "", reason);
++			dst.refused = true;
++			dst.refusal = cause;
++			TableCount::Add(cause, TableCount::PairRefused);
++			Spec::Refuse(is_alt ? "store: alt pair refused" : "store: pair refused");
++		};
+ 		ShaderVertexInputInfo vertex_scratch {};
+ 		ShaderPixelInputInfo  pixel_scratch {};
+ 		const auto vertex_params = PrepareProgram(sh.GetVs(), ctx, buffer.GetUserConfig(), vertex_scratch);
+@@ -2651,19 +2747,34 @@ void RenderExecutor::TableStore(CommandBuffer& buffer, const DrawRenderState& st
+ 			              static_cast<unsigned long long>(state.vertex_info[0].stage.module->id),
+ 			              static_cast<const void*>(pixel_plan),
+ 			              static_cast<unsigned long long>(state.ps_active ? state.ps_input_info.stage.module->id : 0));
+-			return refuse(why, "no resource plan");
++			refuse_dst(why, "no resource plan");
++			return false;
+ 		}
+-		const auto portable = [](const ShaderRecompiler::IR::ResourceSpecialization& specialization, uint32_t mask) {
++		const auto portable = [](const ShaderRecompiler::IR::ResourcePlan& plan,
++		                         const ShaderRecompiler::IR::ResourceSpecialization& specialization, uint32_t mask) {
+ 			auto result = specialization;
+-			for (size_t i = 0; i < result.buffers.size() && i < 32; ++i) {
+-				if (((mask >> i) & 1u) == 0) continue;
+-				result.buffers[i].descriptor_format  = Prospero::BufferFormat::kInvalid;
+-				result.buffers[i].descriptor_swizzle = DstSel(4, 5, 6, 7);
++			for (size_t i = 0; i < result.buffers.size(); ++i) {
++				if (i < 32 && ((mask >> i) & 1u) != 0) {
++					result.buffers[i].descriptor_format  = Prospero::BufferFormat::kInvalid;
++					result.buffers[i].descriptor_swizzle = DstSel(4, 5, 6, 7);
++				}
++				if (i < plan.info.buffers.size() && i < plan.buffer_vector_access.size() &&
++				    plan.buffer_vector_access[i] != 0u) {
++					const auto& base    = plan.info.buffers[i];
++					const bool  swizzle = (result.buffers[i].packed_stride & (1u << 14u)) != 0u;
++					const bool  add_tid = (result.buffers[i].packed_stride & (1u << 20u)) != 0u;
++					if (!swizzle && !add_tid && !result.buffers[i].zero_stride_oob &&
++					    base.indirect_root == ShaderRecompiler::IR::BufferResource::NoIndirectBuffer &&
++					    base.indirect_resources.empty()) {
++						result.buffers[i].packed_stride =
++						    ShaderRecompiler::IR::RuntimeBufferStride | ShaderRecompiler::IR::DynamicBufferBounds;
++					}
++				}
+ 			}
+ 			return result;
+ 		};
+-		const auto vertex_portable = portable(*vertex_specialization, pair->portable[0]);
+-		const auto pixel_portable  = state.ps_active ? portable(*pixel_specialization, pair->portable[1])
++		const auto vertex_portable = portable(*vertex_plan, *vertex_specialization, dst.portable[0]);
++		const auto pixel_portable  = state.ps_active ? portable(*pixel_plan, *pixel_specialization, dst.portable[1])
+ 		                                             : ShaderRecompiler::IR::ResourceSpecialization {};
+ 		uint32_t cursor = 0u;
+ 		const auto vertex = pipelines.GetVertexProgramTable(vertex_params, state.vertex_info[0], vertex_portable, cursor);
+@@ -2671,13 +2782,14 @@ void RenderExecutor::TableStore(CommandBuffer& buffer, const DrawRenderState& st
+ 		if (vertex.status == Status::Refused) {
+ 			const auto text = std::string("program refused (vertex): ") +
+ 			                  (vertex.refusal != nullptr ? *vertex.refusal : std::string("table mode cannot serve it"));
+-			return refuse(text.c_str(), TableIntern(text));
++			refuse_dst(text.c_str(), TableIntern(text));
++			return false;
+ 		}
+ 		if (vertex.status == Status::Pending) {
+-			pair->pending = true;
+-			pair->waiting = vertex.waiting;
++			dst.pending = true;
++			dst.waiting = vertex.waiting;
+ 			Spec::Refuse("store: programs pending");
+-			return;
++			return false;
+ 		}
+ 		PipelineCache::TableProgram pixel {};
+ 		if (state.ps_active) {
+@@ -2685,13 +2797,14 @@ void RenderExecutor::TableStore(CommandBuffer& buffer, const DrawRenderState& st
+ 			if (pixel.status == Status::Refused) {
+ 				const auto text = std::string("program refused (pixel): ") +
+ 				                  (pixel.refusal != nullptr ? *pixel.refusal : std::string("table mode cannot serve it"));
+-				return refuse(text.c_str(), TableIntern(text));
++				refuse_dst(text.c_str(), TableIntern(text));
++				return false;
+ 			}
+ 			if (pixel.status == Status::Pending) {
+-				pair->pending = true;
+-				pair->waiting = pixel.waiting;
++				dst.pending = true;
++				dst.waiting = pixel.waiting;
+ 				Spec::Refuse("store: programs pending");
+-				return;
++				return false;
+ 			}
+ 		}
+ 		const auto serves = [](const ShaderModule* module) {
+@@ -2705,29 +2818,34 @@ void RenderExecutor::TableStore(CommandBuffer& buffer, const DrawRenderState& st
+ 			                     : !module->info.bindings.UsesPushData() ? "program cannot draw: no push data"
+ 			                     : module->info.has_address_writes       ? "program cannot draw: writes by address"
+ 			                                                             : "program cannot draw: GDS";
+-			return refuse("a program table mode cannot draw", cause);
++			refuse_dst("a program table mode cannot draw", cause);
++			return false;
+ 		}
+-		pair->pending     = false;
++		dst.pending     = false;
+ 		Spec::Refuse("store: programs set");
+-		pair->tables      = {vertex.module, state.ps_active ? pixel.module : nullptr};
+-		pair->programs    = {&vertex.module->info, state.ps_active ? &pixel.module->info : nullptr};
+-		pair->plans       = {vertex_plan, pixel_plan};
+-		pair->static_key  = static_key;
+-		pair->has_pixel   = state.ps_active;
+-		pair->code_hashes = {ShaderHashAt(pair->vs), state.ps_active ? ShaderHashAt(pair->ps) : 0};
+-		pair->vertex      = {};
++		dst.tables      = {vertex.module, state.ps_active ? pixel.module : nullptr};
++		dst.programs    = {&vertex.module->info, state.ps_active ? &pixel.module->info : nullptr};
++		dst.plans       = {vertex_plan, pixel_plan};
++		dst.static_key  = static_key;
++		dst.has_pixel   = state.ps_active;
++		dst.code_hashes = {ShaderHashAt(dst.vs), state.ps_active ? ShaderHashAt(dst.ps) : 0};
++		dst.vertex      = {};
+ 		if (vs_info.buffers_num != 0) {
+-			pair->vertex.enabled      = true;
+-			pair->vertex.attrib_count = static_cast<uint8_t>(vs_info.resources_num);
+-			pair->vertex.attrib_reg   = static_cast<uint8_t>(vs_info.fetch_attrib_reg);
+-			pair->vertex.buffer_reg   = static_cast<uint8_t>(vs_info.fetch_buffer_reg);
++			dst.vertex.enabled      = true;
++			dst.vertex.attrib_count = static_cast<uint8_t>(vs_info.resources_num);
++			dst.vertex.attrib_reg   = static_cast<uint8_t>(vs_info.fetch_attrib_reg);
++			dst.vertex.buffer_reg   = static_cast<uint8_t>(vs_info.fetch_buffer_reg);
+ 			for (int i = 0; i < vs_info.resources_num; ++i) {
+-				pair->vertex.semantics[i]    = static_cast<uint8_t>(vs_info.resources_dst[i].attr_id);
+-				pair->vertex.format_words[i] = vs_info.resources[i].fields[3] & 0x7ffffu;
++				dst.vertex.semantics[i]    = static_cast<uint8_t>(vs_info.resources_dst[i].attr_id);
++				dst.vertex.format_words[i] = vs_info.resources[i].fields[3] & 0x7ffffu;
+ 			}
+ 		}
+-		TableRuns(*pair);
+-		TableScoutPublish(*pair);
++		TableRuns(dst);
++		if (!is_alt) TableScoutPublish(dst);
++		return true;
++	};
++	if (pair->programs[0] == nullptr) {
++		if (!init_pair(*pair, false)) return;
+ 	}
+ 	const TableVertexLayout vertex_layout =
+ 	    vs_info.buffers_num != 0 ? TableBuildVertexLayout(vs_info) : TableVertexLayout {};
+@@ -2735,14 +2853,70 @@ void RenderExecutor::TableStore(CommandBuffer& buffer, const DrawRenderState& st
+ 	    vs_info.buffers_num != 0 ? (table.store_state ^ vertex_layout.Hash()) : table.store_state;
+ 	auto variant = std::ranges::find(pair->variants, variant_key, &TableVariant::state);
+ 	if (variant == pair->variants.end()) variant = pair->variants.insert(variant, {.state = variant_key});
++	TablePair* target = pair;
+ 	if (static_key != pair->static_key || state.ps_active != pair->has_pixel) {
+-		variant->refused = true;
+-		Spec::Refuse("store: variant refused (static key)");
+-		return;
++		if ((vs_info.buffers_num != 0) != pair->vertex.enabled) {
++			variant->refused = true;
++			Spec::Refuse("store: variant refused (alt vertex mode)");
++			return;
++		}
++		if (pair->vertex.enabled) {
++			bool match = vs_info.resources_num == pair->vertex.attrib_count &&
++			             vs_info.fetch_attrib_reg == pair->vertex.attrib_reg &&
++			             vs_info.fetch_buffer_reg == pair->vertex.buffer_reg;
++			for (int i = 0; match && i < vs_info.resources_num; ++i) {
++				match = static_cast<uint8_t>(vs_info.resources_dst[i].attr_id) == pair->vertex.semantics[i] &&
++				        (vs_info.resources[i].fields[3] & 0x7ffffu) == pair->vertex.format_words[i];
++			}
++			if (!match) {
++				variant->refused = true;
++				Spec::Refuse("store: variant refused (alt vertex fmt)");
++				return;
++			}
++		}
++		TablePair* found_alt = nullptr;
++		for (auto& alt: pair->alt_pairs) {
++			if (alt->static_key == static_key && alt->has_pixel == state.ps_active) {
++				found_alt = alt.get();
++				break;
++			}
++		}
++		if (found_alt == nullptr) {
++			if (pair->alt_pairs.size() >= TablePair::MaxAltPairs) {
++				variant->refused = true;
++				Spec::Refuse("store: variant refused (alt limit)");
++				return;
++			}
++			const auto write     = CatalogWrite();
++			auto       made      = std::make_unique<TablePair>();
++			made->vs             = pair->vs;
++			made->ps             = pair->ps;
++			made->start_instance = pair->start_instance;
++			made->static_key     = static_key;
++			made->has_pixel      = state.ps_active;
++			made->generation     = pair->generation;
++			pair->alt_pairs.push_back(std::move(made));
++			found_alt = pair->alt_pairs.back().get();
++		}
++		target            = found_alt;
++		variant->alt_pair = target;
++		if (target->refused) {
++			variant->refused = true;
++			Spec::Refuse("store: variant refused (alt program)");
++			return;
++		}
++		if (target->programs[0] == nullptr) {
++			if (!init_pair(*target, true)) {
++				if (target->refused) variant->refused = true;
++				else if (target->waiting) pair->waiting = target->waiting;
++				return;
++			}
++		}
++		Spec::Refuse("store: alt pair used");
+ 	}
+ 	DrawRenderState table_state = state;
+-	table_state.vertex_info[0].stage = {.module = pair->tables[0], .resources = &g_table_no_resources};
+-	if (state.ps_active) table_state.ps_input_info.stage = {.module = pair->tables[1], .resources = &g_table_no_resources};
++	table_state.vertex_info[0].stage = {.module = target->tables[0], .resources = &g_table_no_resources};
++	if (state.ps_active) table_state.ps_input_info.stage = {.module = target->tables[1], .resources = &g_table_no_resources};
+ 	const auto* pipeline = pipelines.GetGraphicsPipeline(buffer, table_state, *m_draw_targets, true, true);
+ 	if (pipeline != nullptr && (!pipeline->native_bindings || pipeline->uses_push_descriptors)) {
+ 		variant->refused = true;

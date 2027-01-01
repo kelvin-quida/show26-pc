@@ -1,0 +1,12 @@
+diff --git a/core/kyty/common/spscQueue.h b/core/kyty/common/spscQueue.h
+--- a/core/kyty/common/spscQueue.h
++++ b/core/kyty/common/spscQueue.h
+@@ -30,7 +30,7 @@
+ 
+ inline std::chrono::nanoseconds SpinBudget() noexcept {
+ 	static const auto budget = [] {
+-		uint64_t micros = 2000;
++		uint64_t micros = 500;
+ 		if (const char* value = std::getenv("KYTY_GPU_SPIN_US"); value != nullptr) {
+ 			micros = std::strtoull(value, nullptr, 10);
+ 		}

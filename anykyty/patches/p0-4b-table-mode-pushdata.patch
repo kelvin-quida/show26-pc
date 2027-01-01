@@ -1,0 +1,315 @@
+diff --git a/core/kyty/graphics/shader/recompiler/ir/ShaderIR.h b/core/kyty/graphics/shader/recompiler/ir/ShaderIR.h
+index 9ef8468..82d304d 100644
+--- a/core/kyty/graphics/shader/recompiler/ir/ShaderIR.h
++++ b/core/kyty/graphics/shader/recompiler/ir/ShaderIR.h
+@@ -670,12 +670,16 @@ struct Bindings {
+ 	[[nodiscard]] uint32_t TableBlockDword() const { return StrideDword() + stride_count; }
+ 	[[nodiscard]] uint32_t ClipPlaneDword() const { return TableBlockDword() + table_block_dwords; }
+ 	[[nodiscard]] uint32_t ShaderDataDwords() const { return ClipPlaneDword() + clip_plane_dwords; }
++	[[nodiscard]] bool     TableBlockInPushDataOnly() const { return table_block_dwords == 3u; }
++	[[nodiscard]] uint32_t PushDataDwords() const {
++		return TableBlockInPushDataOnly() ? 2u : ShaderDataDwords();
++	}
+ 	[[nodiscard]] bool UsesPushData() const {
+ 		return push_data_start_dword != PushData::NoStart;
+ 	}
+ 	void AdvancePushData(uint32_t& cursor) const {
+ 		if (UsesPushData()) {
+-			cursor = push_data_start_dword + ShaderDataDwords();
++			cursor = push_data_start_dword + PushDataDwords();
+ 		}
+ 	}
+ 
+diff --git a/core/kyty/graphics/shader/recompiler/backend/spirv/spirvEmitterModule.cpp b/core/kyty/graphics/shader/recompiler/backend/spirv/spirvEmitterModule.cpp
+index f4a3038..53c5045 100644
+--- a/core/kyty/graphics/shader/recompiler/backend/spirv/spirvEmitterModule.cpp
++++ b/core/kyty/graphics/shader/recompiler/backend/spirv/spirvEmitterModule.cpp
+@@ -410,8 +410,20 @@ void DefineDescriptors(EmitterState& state) {
+ 	}
+ 	bindings.table_block_dwords = table ? 2u : 0u;
+ 	bindings.clip_plane_dwords = 4u * std::bit_width(state.user_clip_planes);
+-	bindings.push_data_start_dword =
+-	    IR::PushData::StartFor(bindings.push_data_start_dword, bindings.ShaderDataDwords());
++	const uint32_t requested_cursor = bindings.push_data_start_dword;
++	uint32_t       fitted_start =
++	    IR::PushData::StartFor(requested_cursor, bindings.ShaderDataDwords());
++	if (table && state.program.stage == ShaderType::Vertex &&
++	    fitted_start != IR::PushData::NoStart &&
++	    fitted_start + bindings.ShaderDataDwords() > IR::PushData::DwordCount - 2u) {
++		fitted_start = IR::PushData::NoStart;
++	}
++	if (table && fitted_start == IR::PushData::NoStart &&
++	    IR::PushData::StartFor(requested_cursor, 2u) != IR::PushData::NoStart) {
++		bindings.table_block_dwords = 3u;
++		fitted_start                = IR::PushData::StartFor(requested_cursor, 2u);
++	}
++	bindings.push_data_start_dword = fitted_start;
+ 	counts[static_cast<size_t>(Kind::ShaderData)] =
+ 	    bindings.ShaderDataDwords() != 0 && !bindings.UsesPushData();
+ 	if (state.program.bindings.UsesPushData() || state.program.stage == ShaderType::Mesh ||
+diff --git a/core/kyty/graphics/shader/recompiler/backend/spirv/spirvEmitterMemoryHelpers.cpp b/core/kyty/graphics/shader/recompiler/backend/spirv/spirvEmitterMemoryHelpers.cpp
+index 3e49d8a..9537e57 100644
+--- a/core/kyty/graphics/shader/recompiler/backend/spirv/spirvEmitterMemoryHelpers.cpp
++++ b/core/kyty/graphics/shader/recompiler/backend/spirv/spirvEmitterMemoryHelpers.cpp
+@@ -12,6 +12,30 @@ uint32_t EmitPushDataLoad(EmitterState& state, uint32_t index) {
+ }
+ 
+ uint32_t EmitShaderDataDwordLoadAt(EmitterState& state, uint32_t dword_index) {
++	if (state.program.bindings.TableBlockInPushDataOnly()) {
++		const auto u64       = TypeU64(state);
++		uint32_t   base_addr = state.table_block;
++		if (base_addr == 0) {
++			const auto low = Unary(
++			    state, spv::OpUConvert, u64,
++			    EmitPushDataLoad(state, ConstantU32(state, state.program.bindings.push_data_start_dword)));
++			const auto high = Unary(
++			    state, spv::OpUConvert, u64,
++			    EmitPushDataLoad(state, ConstantU32(state, state.program.bindings.push_data_start_dword + 1u)));
++			base_addr = Binary(state, spv::OpBitwiseOr, u64, low,
++			                   Binary(state, spv::OpShiftLeftLogical, u64, high, ConstantU32(state, 32)));
++		}
++		const auto slot_index =
++		    EmitAddU32(state, ConstantU32(state, state.program.table_plan.BlockDwords()), dword_index);
++		const auto byte_off = Binary(state, spv::OpShiftLeftLogical, u64,
++		                             Unary(state, spv::OpUConvert, u64, slot_index), ConstantU32(state, 2u));
++		const auto address = Binary(state, spv::OpIAdd, u64, base_addr, byte_off);
++		const auto pointer = Unary(state, spv::OpConvertUToPtr, TypePhysicalU32Pointer(state), address);
++		const auto value   = state.builder.AllocateId();
++		state.builder.AddFunction(spv::OpLoad, TypeU32(state), value, pointer, spv::MemoryAccessAlignedMask,
++		                          static_cast<uint32_t>(sizeof(uint32_t)));
++		return value;
++	}
+ 	if (state.program.bindings.UsesPushData()) return EmitPushDataLoad(state, dword_index);
+ 	if (state.shader_data_storage_variable != 0) {
+ 		const auto pointer = state.builder.AllocateId();
+@@ -26,7 +50,7 @@ uint32_t EmitShaderDataDwordLoadAt(EmitterState& state, uint32_t dword_index) {
+ }
+ 
+ uint32_t EmitShaderDataDwordLoad(EmitterState& state, uint32_t dword_index) {
+-	if (state.program.bindings.UsesPushData()) {
++	if (state.program.bindings.UsesPushData() && !state.program.bindings.TableBlockInPushDataOnly()) {
+ 		dword_index += state.program.bindings.push_data_start_dword;
+ 	}
+ 	return EmitShaderDataDwordLoadAt(state, ConstantU32(state, dword_index));
+@@ -335,7 +359,8 @@ MemoryResourceAccess PrepareStorageBufferResourceAccess(EmitterState& state,
+ 		state.builder.RequireCapability(spv::CapabilityStorageBufferArrayNonUniformIndexing);
+ 		state.builder.AddAnnotation(spv::OpDecorate, access.object_pointer, spv::DecorationNonUniform);
+ 		const auto& bindings   = state.program.bindings;
+-		const auto  data_start = bindings.UsesPushData() ? bindings.push_data_start_dword : 0u;
++		const auto  data_start =
++		    bindings.UsesPushData() && !bindings.TableBlockInPushDataOnly() ? bindings.push_data_start_dword : 0u;
+ 		const auto word = EmitShaderDataDwordLoadAt(state, EmitAddU32(
+ 		    state, ConstantU32(state, bindings.memory_offset_dword + data_start),
+ 		    Binary(state, spv::OpShiftRightLogical, TypeU32(state), array_index, ConstantU32(state, 2))));
+@@ -919,10 +944,13 @@ void EmitTableMode(EmitterState& state) {
+ 	if (!program.table_mode) return;
+ 	const auto& plan = program.table_plan;
+ 	const auto  u64  = TypeU64(state);
+-	const auto  low  = Unary(state, spv::OpUConvert, u64,
+-	                         EmitShaderDataDwordLoad(state, program.bindings.TableBlockDword()));
+-	const auto  high = Unary(state, spv::OpUConvert, u64,
+-	                         EmitShaderDataDwordLoad(state, program.bindings.TableBlockDword() + 1u));
++	const bool push_only = program.bindings.TableBlockInPushDataOnly();
++	const auto low  = Unary(state, spv::OpUConvert, u64,
++	                        push_only ? EmitPushDataLoad(state, ConstantU32(state, program.bindings.push_data_start_dword))
++	                                  : EmitShaderDataDwordLoad(state, program.bindings.TableBlockDword()));
++	const auto high = Unary(state, spv::OpUConvert, u64,
++	                        push_only ? EmitPushDataLoad(state, ConstantU32(state, program.bindings.push_data_start_dword + 1u))
++	                                  : EmitShaderDataDwordLoad(state, program.bindings.TableBlockDword() + 1u));
+ 	state.table_block =
+ 	    Binary(state, spv::OpBitwiseOr, u64, low, Binary(state, spv::OpShiftLeftLogical, u64, high, ConstantU32(state, 32)));
+ 	const auto load = [&](uint32_t dword) {
+diff --git a/core/kyty/graphics/shader/recompiler/backend/spirv/spirvEmitterMemory.cpp b/core/kyty/graphics/shader/recompiler/backend/spirv/spirvEmitterMemory.cpp
+index 8d47a1c..930e40f 100644
+--- a/core/kyty/graphics/shader/recompiler/backend/spirv/spirvEmitterMemory.cpp
++++ b/core/kyty/graphics/shader/recompiler/backend/spirv/spirvEmitterMemory.cpp
+@@ -533,7 +533,8 @@ uint32_t BufferIndexInBounds(ValueEmitContext& ctx, const IR::Inst& inst,
+ 		auto stride = BufferStrideValue(state, mem, buffer.packed_stride);
+ 		if (IR::HasRuntimeStride(buffer.packed_stride) && resource.non_uniform) {
+ 			const auto& bindings = state.program.bindings;
+-			const auto data_start = bindings.UsesPushData() ? bindings.push_data_start_dword : 0u;
++			const auto data_start =
++			    bindings.UsesPushData() && !bindings.TableBlockInPushDataOnly() ? bindings.push_data_start_dword : 0u;
+ 			stride = EmitShaderDataDwordLoadAt(state, EmitAddU32(
+ 			    state, ConstantU32(state, bindings.StrideDword() + data_start), resource.descriptor_index));
+ 		}
+diff --git a/core/kyty/graphics/shader/recompiler/backend/spirv/spirvEmitterProgram.cpp b/core/kyty/graphics/shader/recompiler/backend/spirv/spirvEmitterProgram.cpp
+index 1e3d2e4..923f72d 100644
+--- a/core/kyty/graphics/shader/recompiler/backend/spirv/spirvEmitterProgram.cpp
++++ b/core/kyty/graphics/shader/recompiler/backend/spirv/spirvEmitterProgram.cpp
+@@ -2022,6 +2022,7 @@ void EmitProgram(EmitterState& state) {
+ 	}
+ 	state.builder.AddFunction(spv::OpFunctionEnd);
+ 	state.current_block = nullptr;
++	state.table_block   = 0;
+ 	if (state.program.stage == ShaderType::Mesh) {
+ 		EmitMeshEntryPoint(state);
+ 	}
+diff --git a/core/kyty/graphics/host_gpu/renderer/pipeline/pipelineStoreRecord.cpp b/core/kyty/graphics/host_gpu/renderer/pipeline/pipelineStoreRecord.cpp
+index 3df69c9..01686b8 100644
+--- a/core/kyty/graphics/host_gpu/renderer/pipeline/pipelineStoreRecord.cpp
++++ b/core/kyty/graphics/host_gpu/renderer/pipeline/pipelineStoreRecord.cpp
+@@ -27,8 +27,9 @@ bool ValidTableModule(const ShaderProgramKey& key, uint32_t cursor, const Shader
+ 	    key.guest_traversal || module.guest_traversal || module.bvh != ShaderBvh::None ||
+ 	    !module.function_code.empty() || module.mesh_task ||
+ 	    !info.table_mode || info.stage != key.stage || info.shader_hash != key.hash ||
+-	    layout.table_block_dwords != 2u || (layout.descriptor_mask >> layout.descriptor_counts.size()) != 0 ||
+-	    layout.push_data_start_dword != PushData::StartFor(cursor, layout.ShaderDataDwords()) ||
++	    (layout.table_block_dwords != 2u && layout.table_block_dwords != 3u) ||
++	    (layout.descriptor_mask >> layout.descriptor_counts.size()) != 0 ||
++	    layout.push_data_start_dword != PushData::StartFor(cursor, layout.PushDataDwords()) ||
+ 	    !valid_spirv(spirv) || (!plain_spirv.empty() && (key.stage != ShaderType::Pixel || !valid_spirv(plain_spirv)))) {
+ 		return false;
+ 	}
+diff --git a/core/kyty/graphics/host_gpu/renderer/tableXpr.inc b/core/kyty/graphics/host_gpu/renderer/tableXpr.inc
+index 8f65928..b6ac0bc 100644
+--- a/core/kyty/graphics/host_gpu/renderer/tableXpr.inc
++++ b/core/kyty/graphics/host_gpu/renderer/tableXpr.inc
+@@ -51,6 +51,42 @@ bool TableBufferSpecialized(const ShaderRecompiler::IR::BufferResource&
+ 	       (resource.scalar && descriptor.GetSize() == 0u) == specialized.scalar_empty;
+ }
+ 
++const char* TableBufferSpecMismatchReason(const ShaderRecompiler::IR::BufferResource&                 resource,
++                                          const ShaderRecompiler::IR::ResourceSpecialization::Buffer& specialized,
++                                          const std::array<uint32_t, 4>& words4, bool runtime_format,
++                                          bool vector_access) {
++	runtime_format = runtime_format && specialized.descriptor_format == Prospero::BufferFormat::kInvalid;
++	ShaderBufferResource descriptor;
++	std::copy_n(words4.begin(), 4, descriptor.fields);
++	if (descriptor.Type() != 0) descriptor = {};
++	auto       packed_stride = descriptor.PackedStride();
++	const auto stride        = packed_stride & 0x3fffu;
++	const bool swizzle       = stride != 0u && ((packed_stride >> 14u) & 1u) != 0u;
++	if (stride == 0u) {
++		packed_stride &= ~((1u << 14u) | (3u << 16u));
++	} else if (!swizzle) {
++		packed_stride &= ~(3u << 16u);
++	}
++	if (stride != 0u && descriptor.OutOfBounds() == 0u)
++		packed_stride |= ShaderRecompiler::IR::StructuredBufferBounds;
++	if (descriptor.OutOfBounds() == 3u)
++		packed_stride |= ShaderRecompiler::IR::ExactBufferBounds;
++	if (!vector_access) packed_stride = 0u;
++	const bool any_stride = !swizzle && (specialized.packed_stride & (1u << 14u)) == 0u &&
++	                        resource.indirect_root == ShaderRecompiler::IR::BufferResource::NoIndirectBuffer &&
++	                        resource.indirect_resources.empty();
++	const auto stride_bits = any_stride ? ~0x3fffu : ~0u;
++	if ((packed_stride & stride_bits) != (specialized.packed_stride & stride_bits)) return "blocks: V# stride/oob";
++	if (!runtime_format &&
++	    ((resource.formatted ? descriptor.Format() : Prospero::BufferFormat::kInvalid) != specialized.descriptor_format ||
++	     (resource.formatted ? descriptor.DstSelXYZW() : DstSel(4, 5, 6, 7)) != specialized.descriptor_swizzle))
++		return "blocks: V# format/swizzle";
++	if ((vector_access && descriptor.OutOfBounds() == 0u && stride == 0u) != specialized.zero_stride_oob)
++		return "blocks: V# zero_stride_oob";
++	if ((resource.scalar && descriptor.GetSize() == 0u) != specialized.scalar_empty) return "blocks: V# scalar_empty";
++	return "blocks: V# spec other";
++}
++
+ const ShaderRecompiler::IR::ResourceSnapshot g_table_no_resources {};
+ 
+ }
+@@ -1596,6 +1632,16 @@ bool RenderExecutor::TableBlocks(TablePair& pair, std::array<std::span<const uin
+ 					pair.portable[st] |= 1u << i;
+ 					pair.respecialize = true;
+ 				}
++				const auto& resources = pair.programs[st]->info.buffers;
++				const auto& specified = pair.tables[st]->specialization.buffers;
++				const char* reason    = i < specified.size()
++				                            ? TableBufferSpecMismatchReason(
++				                                  resources[i], specified[i], words4,
++				                                  i < 32 && ((plan.runtime_formats >> i) & 1u) != 0,
++				                                  i < pair.plans[st]->buffer_vector_access.size() &&
++				                                      pair.plans[st]->buffer_vector_access[i] != 0u)
++				                            : "blocks: V# spec other";
++				Spec::Refuse(reason);
+ 				return Spec::Refuse("blocks: another V# specialization"), false;
+ 			}
+ 			if (resource.written || resource.atomic) {
+@@ -1756,7 +1802,23 @@ bool RenderExecutor::TableBlocks(TablePair& pair, std::array<std::span<const uin
+ 			block[plan.BufferDword(i) + 3] = word;
+ 			block[plan.BufferDword(i) + 4] = stride;
+ 		}
+-		if (plan.BlockDwords() != 0) {
++		block.resize(plan.BlockDwords());
++		if (program.bindings.TableBlockInPushDataOnly()) {
++			const uint32_t base  = plan.BlockDwords();
++			const uint32_t total = base + program.bindings.ShaderDataDwords();
++			block.resize(total);
++			std::fill(block.begin() + static_cast<std::ptrdiff_t>(base), block.end(), 0u);
++			for (size_t i = 0; i < program.info.user_data_registers.size(); ++i) {
++				const auto index = program.info.user_data_registers[i] - program.user_data_base;
++				block[base + i]  = index < user_data[st].size() ? user_data[st][index] : 0u;
++			}
++			if (program.stage == ShaderType::Pixel) {
++				const uint32_t mip_base = base + program.bindings.MipStatsDword();
++				for (size_t i = 0; i < table.lod_stats.size() && mip_base + i < total; ++i)
++					block[mip_base + i] = table.lod_stats[i];
++			}
++		}
++		if (!block.empty()) {
+ 			const auto copied = Spec::Current() == nullptr
+ 			                        ? std::optional<uint64_t> {upload.Copy(block.data(), block.size() * sizeof(uint32_t), 16)}
+ 			                        : upload.TryCopy(block.data(), block.size() * sizeof(uint32_t), 16);
+@@ -2265,6 +2327,12 @@ RenderExecutor::TableResult RenderExecutor::TableDraw(CommandBuffer& buffer, Tab
+ 		const auto& program  = *pair.programs[st];
+ 		const auto& bindings = program.bindings;
+ 		if (!bindings.UsesPushData()) continue;
++		if (bindings.TableBlockInPushDataOnly()) {
++			push_dwords = std::max(push_dwords, bindings.push_data_start_dword + 2u);
++			push_data.dwords[bindings.push_data_start_dword]      = static_cast<uint32_t>(blocks[st]);
++			push_data.dwords[bindings.push_data_start_dword + 1u] = static_cast<uint32_t>(blocks[st] >> 32u);
++			continue;
++		}
+ 		push_dwords = std::max(push_dwords, bindings.push_data_start_dword + bindings.ShaderDataDwords());
+ 		for (size_t i = 0; i < program.info.user_data_registers.size(); ++i) {
+ 			const auto index = program.info.user_data_registers[i] - program.user_data_base;
+@@ -2597,27 +2665,35 @@ void RenderExecutor::TableStore(CommandBuffer& buffer, const DrawRenderState& st
+ 		const auto vertex_portable = portable(*vertex_specialization, pair->portable[0]);
+ 		const auto pixel_portable  = state.ps_active ? portable(*pixel_specialization, pair->portable[1])
+ 		                                             : ShaderRecompiler::IR::ResourceSpecialization {};
+-		using ShaderRecompiler::IR::PushData;
+-		auto pixel_cursor = PushData::GraphicsStageCursor(ShaderType::Pixel);
+-		auto vertex_cursor = PushData::GraphicsStageCursor(ShaderType::Vertex);
+-		PipelineCache::TableProgram pixel {};
+-		if (state.ps_active)
+-			pixel = pipelines.GetPixelProgramTable(pixel_params, state.ps_input_info, pixel_portable, pixel_cursor);
+-		const auto vertex = pipelines.GetVertexProgramTable(vertex_params, state.vertex_info[0], vertex_portable, vertex_cursor);
++		uint32_t cursor = 0u;
++		const auto vertex = pipelines.GetVertexProgramTable(vertex_params, state.vertex_info[0], vertex_portable, cursor);
+ 		using Status = PipelineCache::TableStatus;
+-		if (vertex.status == Status::Refused || (state.ps_active && pixel.status == Status::Refused)) {
+-			const auto* why  = vertex.status == Status::Refused ? vertex.refusal : pixel.refusal;
+-			const auto  text = std::string(vertex.status == Status::Refused ? "program refused (vertex): "
+-			                                                                : "program refused (pixel): ") +
+-			                  (why != nullptr ? *why : std::string("table mode cannot serve it"));
++		if (vertex.status == Status::Refused) {
++			const auto text = std::string("program refused (vertex): ") +
++			                  (vertex.refusal != nullptr ? *vertex.refusal : std::string("table mode cannot serve it"));
+ 			return refuse(text.c_str(), TableIntern(text));
+ 		}
+-		if (vertex.status == Status::Pending || (state.ps_active && pixel.status == Status::Pending)) {
++		if (vertex.status == Status::Pending) {
+ 			pair->pending = true;
+-			pair->waiting = vertex.status == Status::Pending ? vertex.waiting : pixel.waiting;
++			pair->waiting = vertex.waiting;
+ 			Spec::Refuse("store: programs pending");
+ 			return;
+ 		}
++		PipelineCache::TableProgram pixel {};
++		if (state.ps_active) {
++			pixel = pipelines.GetPixelProgramTable(pixel_params, state.ps_input_info, pixel_portable, cursor);
++			if (pixel.status == Status::Refused) {
++				const auto text = std::string("program refused (pixel): ") +
++				                  (pixel.refusal != nullptr ? *pixel.refusal : std::string("table mode cannot serve it"));
++				return refuse(text.c_str(), TableIntern(text));
++			}
++			if (pixel.status == Status::Pending) {
++				pair->pending = true;
++				pair->waiting = pixel.waiting;
++				Spec::Refuse("store: programs pending");
++				return;
++			}
++		}
+ 		const auto serves = [](const ShaderModule* module) {
+ 			return module != nullptr && module->info.table_mode && module->info.bindings.UsesPushData() &&
+ 			       !module->info.has_address_writes && !module->info.info.uses_gds;

@@ -1,0 +1,643 @@
+diff --git a/core/kyty/graphics/host_gpu/renderer/renderDraw.cpp b/core/kyty/graphics/host_gpu/renderer/renderDraw.cpp
+index 636d893..952f79c 100644
+--- a/core/kyty/graphics/host_gpu/renderer/renderDraw.cpp
++++ b/core/kyty/graphics/host_gpu/renderer/renderDraw.cpp
+@@ -2498,7 +2498,8 @@ void RenderExecutor::ExecutePreparedDraw(CommandBuffer& buffer, const DrawCallIn
+ 		           : !draw.indexed                                                      ? "unstorable: not indexed"
+ 		           : emit.indirect.address == 0 && index_source.host_data != nullptr ? "unstorable: host indices"
+ 		           : draw_dwords != 0                                                   ? "unstorable: draw data"
+-		           : vertex_bindings.count != 0                                         ? "unstorable: vertex buffers"
++		           : vertex_bindings.count != 0 && !state.vertex_info[0].has_dynamic_vertex_fetch
++		               ? "unstorable: non-dynamic vertex buffers"
+ 		                                                                                : nullptr);
+ 	}
+ }
+diff --git a/core/kyty/graphics/host_gpu/renderer/nativeXpr.inc b/core/kyty/graphics/host_gpu/renderer/nativeXpr.inc
+index 27e8556..3e9e0d4 100644
+--- a/core/kyty/graphics/host_gpu/renderer/nativeXpr.inc
++++ b/core/kyty/graphics/host_gpu/renderer/nativeXpr.inc
+@@ -39,12 +39,16 @@ struct RenderExecutor::NativeXprCache {
+ 	const NativeXprDrawState* last_state     = nullptr;
+ 	uint64_t                  last_state_key = 0;
+ 	struct Emit {
+-		uint64_t                       generation = UINT64_MAX;
+-		const NativeXprDrawState*      state      = nullptr;
+-		const PipelineCache::Pipeline* pipeline   = nullptr;
+-		uint64_t                       index_base = 0, index_bytes = 0;
+-		vk::IndexType                  index_type = vk::IndexType::eUint16;
+-		bool                           query_bias = false;
++		uint64_t                                                   generation = UINT64_MAX;
++		const NativeXprDrawState*                                  state      = nullptr;
++		const PipelineCache::Pipeline*                             pipeline   = nullptr;
++		uint64_t                                                   index_base = 0, index_bytes = 0;
++		vk::IndexType                                              index_type = vk::IndexType::eUint16;
++		bool                                                       query_bias = false;
++		uint32_t                                                   vertex_count = 0;
++		std::array<vk::Buffer, ShaderVertexInputInfo::RES_MAX>     vertex_buffers {};
++		std::array<vk::DeviceSize, ShaderVertexInputInfo::RES_MAX> vertex_offsets {};
++		std::array<vk::DeviceSize, ShaderVertexInputInfo::RES_MAX> vertex_sizes {};
+ 	} emit;
+ 	struct RetiredSet {
+ 		vk::DescriptorPool pool;
+diff --git a/core/kyty/graphics/host_gpu/renderer/tableXpr.inc b/core/kyty/graphics/host_gpu/renderer/tableXpr.inc
+index 7668483..8f65928 100644
+--- a/core/kyty/graphics/host_gpu/renderer/tableXpr.inc
++++ b/core/kyty/graphics/host_gpu/renderer/tableXpr.inc
+@@ -99,6 +99,63 @@ struct TableRoleSide {
+ 	}
+ };
+ 
++namespace {
++struct TableVertexLayout {
++	uint8_t                                              binding_count   = 0;
++	uint8_t                                              attribute_count = 0;
++	std::array<uint32_t, ShaderVertexInputInfo::RES_MAX> strides {};
++	std::array<uint8_t, ShaderVertexInputInfo::RES_MAX>  instances {};
++	std::array<uint8_t, ShaderVertexInputInfo::RES_MAX>  attr_bindings {};
++	std::array<uint32_t, ShaderVertexInputInfo::RES_MAX> attr_offsets {};
++
++	bool operator==(const TableVertexLayout& other) const noexcept {
++		if (binding_count != other.binding_count || attribute_count != other.attribute_count) return false;
++		for (uint8_t b = 0; b < binding_count; ++b)
++			if (strides[b] != other.strides[b] || instances[b] != other.instances[b]) return false;
++		for (uint8_t a = 0; a < attribute_count; ++a)
++			if (attr_bindings[a] != other.attr_bindings[a] || attr_offsets[a] != other.attr_offsets[a]) return false;
++		return true;
++	}
++
++	[[nodiscard]] uint64_t Hash() const noexcept {
++		uint64_t   h   = (uint64_t {binding_count} << 8u) | attribute_count;
++		const auto mix = [&](uint64_t v) {
++			h ^= v * 0x9e3779b97f4a7c15ull;
++			h = (h << 27u) | (h >> 37u);
++			h = h * 0x94d049bb133111ebull + 0x52dce729ull;
++		};
++		for (uint8_t b = 0; b < binding_count; ++b)
++			mix((uint64_t {strides[b]} << 1u) | instances[b]);
++		for (uint8_t a = 0; a < attribute_count; ++a)
++			mix((uint64_t {attr_offsets[a]} << 8u) | attr_bindings[a]);
++		return h == 0 ? 1ull : h;
++	}
++};
++
++struct TableVertexDraw {
++	TableVertexLayout                                    layout {};
++	uint64_t                                             layout_hash = 0;
++	std::array<uint64_t, ShaderVertexInputInfo::RES_MAX> addrs {};
++	std::array<uint64_t, ShaderVertexInputInfo::RES_MAX> sizes {};
++};
++
++TableVertexLayout TableBuildVertexLayout(const ShaderVertexInputInfo& vs_info) {
++	TableVertexLayout layout {};
++	layout.binding_count   = static_cast<uint8_t>(vs_info.buffers_num);
++	layout.attribute_count = static_cast<uint8_t>(vs_info.resources_num);
++	for (int b = 0; b < vs_info.buffers_num; ++b) {
++		layout.strides[b]   = vs_info.buffers[b].stride;
++		layout.instances[b] = vs_info.buffers[b].fetch_index != 0 ? 1u : 0u;
++	}
++	for (int a = 0; a < vs_info.resources_num; ++a) {
++		const int b             = vs_info.resources_dst[a].buffer_index;
++		layout.attr_bindings[a] = static_cast<uint8_t>(b);
++		layout.attr_offsets[a]  = static_cast<uint32_t>(vs_info.resources[a].Base48() - vs_info.buffers[b].addr);
++	}
++	return layout;
++}
++}
++
+ struct RenderExecutor::TableVariant {
+ 	uint64_t                       state          = 0;
+ 	const PipelineCache::Pipeline* pipeline       = nullptr;
+@@ -107,6 +164,7 @@ struct RenderExecutor::TableVariant {
+ 	uint32_t                       colors         = 0;
+ 	bool                           has_depth      = false;
+ 	bool                           has_stencil    = false;
++	TableVertexLayout              vertex_layout {};
+ 	std::array<Prospero::ColorComponentMapping, RENDER_COLOR_ATTACHMENTS_MAX> mapping {};
+ };
+ 
+@@ -262,6 +320,14 @@ struct RenderExecutor::TablePair {
+ 	TablePair* next = nullptr;
+ 	uint64_t used_frame = 0;
+ 	uint64_t scout_version = 0;
++	struct VertexFetch {
++		uint8_t                                              attrib_count = 0;
++		uint8_t                                              attrib_reg   = 0;
++		uint8_t                                              buffer_reg   = 0;
++		bool                                                 enabled      = false;
++		std::array<uint8_t, ShaderVertexInputInfo::RES_MAX>  semantics {};
++		std::array<uint32_t, ShaderVertexInputInfo::RES_MAX> format_words {};
++	} vertex {};
+ };
+ 
+ struct RenderExecutor::TableXpr {
+@@ -314,6 +380,9 @@ struct RenderExecutor::TableXpr {
+ 	};
+ 	HeldBuffer                   args;
+ 	std::array<HeldBuffer, 8192> indices;
++	std::array<HeldBuffer, 4096> vertex_buffers;
++	TableVertexDraw              vertex_draw {};
++	bool                         vertex_draw_valid = false;
+ 	struct alignas(64) ResolvedBuffer {
+ 		std::array<uint32_t, 4> words {};
+ 		uint32_t                last_touch_frame = 0, special = 0;
+@@ -466,6 +535,154 @@ static void TablePrefetchArrays(const Pair& pair, const Set* set) {
+ 	}
+ }
+ 
++template <typename Table, typename VertexFetch>
++static bool TableReadVertexBuffers(Table& table, RenderContext& context, const VertexFetch& vf,
++                                   std::span<const uint32_t> vs_user_data, TableVertexDraw& out) {
++	if (!vf.enabled || vf.attrib_count == 0 || vf.attrib_count > ShaderVertexInputInfo::RES_MAX) return false;
++	if (vf.attrib_reg + 1u >= vs_user_data.size() || vf.buffer_reg + 1u >= vs_user_data.size()) return false;
++	const uint64_t attrib_addr =
++	    uint64_t {vs_user_data[vf.attrib_reg]} | (uint64_t {vs_user_data[vf.attrib_reg + 1u]} << 32u);
++	const uint64_t buffer_addr =
++	    uint64_t {vs_user_data[vf.buffer_reg]} | (uint64_t {vs_user_data[vf.buffer_reg + 1u]} << 32u);
++	if (attrib_addr == 0 || buffer_addr == 0 || (attrib_addr & 3u) != 0 || (buffer_addr & 3u) != 0) return false;
++	if (const auto epoch = context.MappedRangesVersion(); epoch != table.mapping_epoch) {
++		table.mapped.fill(UINT64_MAX);
++		table.mapping_epoch = epoch;
++	}
++	const std::atomic<uint64_t>* granules = context.ReadGranules();
++	uint64_t                     last_page = UINT64_MAX;
++	bool                         direct    = false;
++	const auto                   read_words = [&](uint64_t addr, uint32_t count, uint32_t* dst) {
++		const uint64_t bytes = uint64_t {count} * 4u;
++		if (count == 0 || (addr & 3u) != 0 || addr > UINT64_MAX - bytes) return false;
++		for (auto page = addr >> 14u; page <= (addr + bytes - 1u) >> 14u; ++page) {
++			auto& seen = table.mapped[page & 255u];
++			if (seen == page) continue;
++			if (!Libs::LibKernel::Memory::IsFullyMapped(page << 14u, 16384)) return false;
++			seen = page;
++		}
++		const uint64_t first = addr >> 12u;
++		if (first == (addr + bytes - 1u) >> 12u) {
++			if (first != last_page) {
++				last_page          = first;
++				const auto granule = first >> (PageManager::READ_GRANULE_BITS - 12u);
++				direct             = (addr < TRACKER_ADDRESS_SIZE &&
++				                      ((granules[granule / 64u].load(std::memory_order_acquire) >> (granule % 64u)) & 1u) == 0) ||
++				                     !context.HasReadWatchers(first << 12u, 4096);
++			}
++			if (direct) {
++				const auto* from = reinterpret_cast<const volatile uint32_t*>(addr);
++				for (uint32_t i = 0; i < count; ++i) dst[i] = from[i];
++				return true;
++			}
++		}
++		return TableReadRun(addr, count, dst);
++	};
++
++	uint32_t                                                                 sharp_mask = 0;
++	std::array<std::array<uint32_t, 4>, ShaderVertexInputInfo::RES_MAX>      sharps {};
++	std::array<ShaderBufferResource, ShaderVertexInputInfo::RES_MAX>         resources {};
++	std::array<uint32_t, ShaderVertexInputInfo::RES_MAX>                     fetch_indices {};
++	for (uint8_t i = 0; i < vf.attrib_count; ++i) {
++		uint32_t attribute = 0;
++		if (!read_words(attrib_addr + uint64_t {vf.semantics[i]} * 4u, 1u, &attribute)) return false;
++		const uint32_t index       = attribute & 0x1fu;
++		const auto     format      = static_cast<Prospero::VertexAttribFormat>((attribute >> 5u) & 0x1ffu);
++		const uint32_t offset      = (attribute >> 14u) & 0xfffu;
++		const uint32_t fetch_index = (attribute >> 26u) & 0x1u;
++		if (index >= ShaderVertexInputInfo::RES_MAX) return false;
++		if (((sharp_mask >> index) & 1u) == 0) {
++			if (!read_words(buffer_addr + uint64_t {index} * 16u, 4u, sharps[index].data())) return false;
++			sharp_mask |= 1u << index;
++		}
++		ShaderBufferResource r;
++		r.fields[0] = sharps[index][0];
++		r.fields[1] = sharps[index][1];
++		r.fields[2] = sharps[index][2];
++		r.fields[3] = sharps[index][3];
++		if (r.AddTid() || r.SwizzleEnabled()) return false;
++		if (format != Prospero::VertexAttribFormat::kInvalid) {
++			const auto format_raw    = static_cast<uint32_t>(format);
++			const auto buffer_format = format_raw >> 2u;
++			const auto channels      = (format_raw & 3u) + 1u;
++			r.fields[3] = (r.fields[3] & ~((0x7fu << 12u) | 0xfffu)) |
++			              (buffer_format << 12u) |
++			              DstSel(4, channels > 1u ? 5u : 0u, channels > 2u ? 6u : 0u,
++			                     channels > 3u ? 7u : 1u);
++		}
++		if ((r.fields[3] & 0x7ffffu) != vf.format_words[i]) return false;
++		if (offset != 0) r.UpdateAddress48(r.Base48() + offset);
++		resources[i]     = r;
++		fetch_indices[i] = fetch_index;
++	}
++
++	uint8_t                                              buffers_num = 0;
++	std::array<uint64_t, ShaderVertexInputInfo::RES_MAX> addrs {};
++	std::array<uint32_t, ShaderVertexInputInfo::RES_MAX> strides {};
++	std::array<uint32_t, ShaderVertexInputInfo::RES_MAX> num_records {};
++	std::array<uint32_t, ShaderVertexInputInfo::RES_MAX> buf_fetch {};
++	std::array<uint8_t, ShaderVertexInputInfo::RES_MAX>  attr_bindings {};
++	for (uint8_t ri = 0; ri < vf.attrib_count; ++ri) {
++		const auto& r  = resources[ri];
++		uint8_t     bi = 0;
++		for (; bi < buffers_num; ++bi) {
++			const uint64_t stride = strides[bi];
++			if (stride == r.Stride() && buf_fetch[bi] == fetch_indices[ri]) {
++				const uint64_t rbase   = r.Base48();
++				const uint64_t base    = std::min(rbase, addrs[bi]);
++				const uint64_t offset1 = rbase - base;
++				const uint64_t offset2 = addrs[bi] - base;
++				if (offset1 < stride && offset2 < stride) {
++					if (num_records[bi] != r.NumRecords()) return false;
++					addrs[bi] = base;
++					break;
++				}
++			}
++		}
++		if (bi == buffers_num) {
++			if (buffers_num >= ShaderVertexInputInfo::RES_MAX) return false;
++			addrs[bi]       = r.Base48();
++			strides[bi]     = r.Stride();
++			num_records[bi] = r.NumRecords();
++			buf_fetch[bi]   = fetch_indices[ri];
++			++buffers_num;
++		}
++		attr_bindings[ri] = bi;
++	}
++
++	out.layout.binding_count   = buffers_num;
++	out.layout.attribute_count = vf.attrib_count;
++	for (uint8_t b = 0; b < buffers_num; ++b) {
++		out.layout.strides[b]   = strides[b];
++		out.layout.instances[b] = buf_fetch[b] != 0 ? 1u : 0u;
++		out.addrs[b]            = addrs[b];
++		if (strides[b] != 0 || num_records[b] == 0) {
++			out.sizes[b] = uint64_t {strides[b]} * num_records[b];
++		} else {
++			uint64_t size = 0;
++			for (uint8_t i = 0; i < vf.attrib_count; ++i) {
++				if (attr_bindings[i] != b) continue;
++				const auto&    res    = resources[i];
++				const uint64_t extent = res.OutOfBounds() == 2
++				                            ? res.Base48() - addrs[b] +
++				                                  ShaderRecompiler::Format::GetFormatInfo(res.Format()).byte_size
++				                            : uint64_t {num_records[b]};
++				size = std::max(size, extent);
++			}
++			out.sizes[b] = size;
++		}
++	}
++	for (uint8_t a = 0; a < vf.attrib_count; ++a) {
++		const uint8_t  b = attr_bindings[a];
++		const uint64_t rbase = resources[a].Base48();
++		if (rbase < addrs[b] || rbase - addrs[b] > UINT32_MAX) return false;
++		out.layout.attr_bindings[a] = b;
++		out.layout.attr_offsets[a]  = static_cast<uint32_t>(rbase - addrs[b]);
++	}
++	out.layout_hash = out.layout.Hash();
++	return true;
++}
++
+ RenderExecutor::TableResult RenderExecutor::TableTry(CommandBuffer& buffer, std::span<const uint64_t> commands,
+                                                      uint64_t index_base, uint64_t index_bytes,
+                                                      vk::IndexType index_type, const NativeXprDirectDraw* direct) {
+@@ -540,6 +757,20 @@ RenderExecutor::TableResult RenderExecutor::TableTry(CommandBuffer& buffer, std:
+ 	if (FrameGen::Enabled() && pair.programs[0] != nullptr &&
+ 	    FrameGen::IsGbufferVertexShader(pair.programs[0]->shader_hash) && (Role() != 0 || FrameGen::WantsCamera()))
+ 		return Spec::Refuse("table: frame generation camera"), TableResult::Native;
++	struct VertexDrawGuard {
++		bool& flag;
++		~VertexDrawGuard() { flag = false; }
++	} const vdraw_guard {table.vertex_draw_valid};
++	table.vertex_draw_valid = false;
++	uint64_t variant_key    = cache.state_key;
++	if (pair.programs[0] != nullptr && pair.vertex.enabled) {
++		const std::span<const uint32_t> vs_user_data(
++		    vs.gs_user_sgpr.value, std::min<uint32_t>(vs.gs_regs.rsrc2.user_sgpr, HW::UserSgprInfo::SGPRS_MAX));
++		if (!TableReadVertexBuffers(table, m_context, pair.vertex, vs_user_data, table.vertex_draw))
++			return Spec::Refuse("table: vertex layout"), TableResult::Native;
++		table.vertex_draw_valid = true;
++		variant_key             = cache.state_key ^ table.vertex_draw.layout_hash;
++	}
+ 	const auto request_store = [&] {
+ 		if (Spec::Current() != nullptr) return Spec::Refuse("table store"), TableResult::Native;
+ 		if (pair.waiting) {
+@@ -551,34 +782,34 @@ RenderExecutor::TableResult RenderExecutor::TableTry(CommandBuffer& buffer, std:
+ 			table.store_frame    = frame;
+ 			table.store_requests = 0;
+ 		}
+-		if (pair.store_frame == frame && pair.store_state == cache.state_key)
++		if (pair.store_frame == frame && pair.store_state == variant_key)
+ 			return Spec::Refuse("deferred: stored this frame"), LiveCounters::Add(LiveCounters::TableStoreDeferred), TableResult::Deferred;
+ 		if (table.store_requests >= TableXpr::StoreBudget)
+ 			return Spec::Refuse("deferred: store budget"), LiveCounters::Add(LiveCounters::TableStoreDeferred), TableResult::Native;
+ 		++table.store_requests;
+ 		Spec::Refuse("store: requested");
+ 		pair.store_frame  = frame;
+-		pair.store_state  = cache.state_key;
++		pair.store_state  = variant_key;
+ 		table.store       = &pair;
+ 		table.store_state = cache.state_key;
+ 		return TableResult::Store;
+ 	};
+ 	const bool memo = Role() == 0;
+ 	if (memo) {
+-		auto& entry = table.MemoAt(&pair, cache.state_key);
+-		if (entry.pair == &pair && entry.key == cache.state_key && entry.epoch == table.memo_epoch &&
++		auto& entry = table.MemoAt(&pair, variant_key);
++		if (entry.pair == &pair && entry.key == variant_key && entry.epoch == table.memo_epoch &&
+ 		    entry.variant < pair.variants.size() && pair.programs[0] != nullptr) {
+ 			auto& memo_variant = pair.variants[entry.variant];
+ 			bool verify = false, differs = false;
+ 			if (const auto every = TableMemoVerifyEvery();
+-			    every > 0 && memo_variant.state == cache.state_key && memo_variant.pipeline != nullptr &&
++			    every > 0 && memo_variant.state == variant_key && memo_variant.pipeline != nullptr &&
+ 			    !memo_variant.refused && ++table.memo_verify_count % static_cast<uint64_t>(every) == 0) {
+ 				verify           = true;
+ 				const bool hinted = pair.variant_hint < pair.variants.size() &&
+-				                    pair.variants[pair.variant_hint].state == cache.state_key;
++				                    pair.variants[pair.variant_hint].state == variant_key;
+ 				const auto full_variant =
+ 				    hinted ? pair.variant_hint
+-				           : static_cast<uint32_t>(std::ranges::find(pair.variants, cache.state_key, &TableXpr::Variant::state) -
++				           : static_cast<uint32_t>(std::ranges::find(pair.variants, variant_key, &TableXpr::Variant::state) -
+ 				                                   pair.variants.begin());
+ 				const NativeXprDrawState* full_state = nullptr;
+ 				if (cache.last_state != nullptr && cache.last_state_key == cache.state_key) {
+@@ -590,13 +821,13 @@ RenderExecutor::TableResult RenderExecutor::TableTry(CommandBuffer& buffer, std:
+ 				}
+ 				LiveCounters::Add(LiveCounters::TableMemoVerified);
+ 				const uint32_t differ = (full_variant != entry.variant ? 1u : 0u) | (full_state != entry.state ? 2u : 0u);
+-				TableMemoChecked(differ, pair.vs, pair.ps, cache.state_key);
++				TableMemoChecked(differ, pair.vs, pair.ps, variant_key);
+ 				if (differ != 0) {
+ 					differs     = true;
+ 					entry.epoch = 0;
+ 				}
+ 			}
+-			if (!differs && memo_variant.state == cache.state_key && memo_variant.pipeline != nullptr &&
++			if (!differs && memo_variant.state == variant_key && memo_variant.pipeline != nullptr &&
+ 			    !memo_variant.refused) {
+ 				const auto& memo_state = *entry.state;
+ 				pair.variant_hint      = entry.variant;
+@@ -614,9 +845,9 @@ RenderExecutor::TableResult RenderExecutor::TableTry(CommandBuffer& buffer, std:
+ 			}
+ 		}
+ 	}
+-	const bool hint    = pair.variant_hint < pair.variants.size() && pair.variants[pair.variant_hint].state == cache.state_key;
++	const bool hint    = pair.variant_hint < pair.variants.size() && pair.variants[pair.variant_hint].state == variant_key;
+ 	const auto variant = hint ? pair.variants.begin() + pair.variant_hint
+-	                          : std::ranges::find(pair.variants, cache.state_key, &TableXpr::Variant::state);
++	                          : std::ranges::find(pair.variants, variant_key, &TableXpr::Variant::state);
+ 	if (variant != pair.variants.end()) pair.variant_hint = static_cast<uint32_t>(variant - pair.variants.begin());
+ 	if (variant != pair.variants.end() && variant->refused) return Spec::Refuse("table: variant refused"), TableResult::Native;
+ 	if (pair.programs[0] == nullptr || variant == pair.variants.end() || variant->pipeline == nullptr) {
+@@ -636,9 +867,9 @@ RenderExecutor::TableResult RenderExecutor::TableTry(CommandBuffer& buffer, std:
+ 	if (!NativeXprTargetsCurrent(draw_state)) return LiveCounters::Add(LiveCounters::TableStoreTargets), request_store();
+ 	const auto result = TableDraw(buffer, pair, *variant, draw_state, commands, index_base, index_bytes, index_type, direct);
+ 	if (memo && result == TableResult::Drawn)
+-		table.MemoAt(&pair, cache.state_key) = {&pair, cache.state_key, table.memo_epoch, &draw_state,
+-		                                        const_cast<TableImageSet*>(table.last_set),
+-		                                        static_cast<uint32_t>(variant - pair.variants.begin())};
++		table.MemoAt(&pair, variant_key) = {&pair, variant_key, table.memo_epoch, &draw_state,
++		                                    const_cast<TableImageSet*>(table.last_set),
++		                                    static_cast<uint32_t>(variant - pair.variants.begin())};
+ 	return result;
+ }
+ 
+@@ -1761,6 +1992,19 @@ RenderExecutor::TableResult RenderExecutor::TableDraw(CommandBuffer& buffer, Tab
+ 	                              std::min<uint32_t>(sh.GetVs().gs_regs.rsrc2.user_sgpr, HW::UserSgprInfo::SGPRS_MAX)),
+ 	    std::span<const uint32_t>(sh.GetPs().ps_user_sgpr.value,
+ 	                              std::min<uint32_t>(sh.GetPs().ps_regs.rsrc2.user_sgpr, HW::UserSgprInfo::SGPRS_MAX))};
++	TableVertexDraw        local_vertex_draw {};
++	const TableVertexDraw* vdraw = nullptr;
++	if (pair.vertex.enabled) {
++		if (table.vertex_draw_valid) {
++			vdraw = &table.vertex_draw;
++		} else {
++			if (!TableReadVertexBuffers(table, m_context, pair.vertex, user_data[0], local_vertex_draw))
++				return Spec::Refuse("table: vertex layout"), TableResult::Native;
++			vdraw = &local_vertex_draw;
++		}
++		if (vdraw->layout != variant.vertex_layout)
++			return Spec::Refuse("table: vertex layout changed"), TableResult::Native;
++	}
+ 	if (index_base != 0) {
+ 		const auto* held = &table.indices[(index_base * 0x9e3779b97f4a7c15ull) >> 51u];
+ 		__builtin_prefetch(held);
+@@ -1877,6 +2121,96 @@ RenderExecutor::TableResult RenderExecutor::TableDraw(CommandBuffer& buffer, Tab
+ 		});
+ 		if (indices.first == nullptr) return Spec::Refuse("table: index buffer"), TableResult::Native;
+ 	}
++	PreparedVertexBuffers prepared_vb {};
++	if (vdraw != nullptr && vdraw->layout.binding_count != 0) {
++		const uint32_t count = vdraw->layout.binding_count;
++		prepared_vb.count    = count;
++		bool overlap         = false;
++		for (uint32_t i = 0; i < count; ++i) {
++			const uint64_t size = vdraw->sizes[i];
++			if (size == 0) continue;
++			const uint64_t addr = vdraw->addrs[i];
++			if (addr == 0 || size > UINT64_MAX - addr)
++				return Spec::Refuse("table: vertex buffer range"), TableResult::Native;
++			const uint64_t end = addr + size;
++			for (uint32_t j = 0; j < i; ++j) {
++				if (vdraw->sizes[j] == 0) continue;
++				const uint64_t jaddr = vdraw->addrs[j];
++				const uint64_t jend  = jaddr + vdraw->sizes[j];
++				if (addr <= jend && jaddr <= end) {
++					overlap = true;
++					break;
++				}
++			}
++			if (overlap) break;
++		}
++		vk::Buffer null_buffer = nullptr;
++		if (!overlap) {
++			for (uint32_t i = 0; i < count; ++i) {
++				const uint64_t size = vdraw->sizes[i];
++				if (size == 0) {
++					if (null_buffer == nullptr) null_buffer = buffer_cache.GetBuffer(NULL_BUFFER_ID).Handle();
++					prepared_vb.buffers[i] = null_buffer;
++					prepared_vb.offsets[i] = 0;
++					prepared_vb.sizes[i]   = 0;
++					continue;
++				}
++				const uint64_t addr    = vdraw->addrs[i];
++				const uint64_t clamped = Libs::LibKernel::Memory::ClampRangeSizeOrZero(addr, size);
++				if (clamped == 0) return Spec::Refuse("table: vertex buffer unmapped"), TableResult::Native;
++				const auto vb = obtain(table.vertex_buffers[(addr * 0x9e3779b97f4a7c15ull) >> 52u], addr, clamped, [] {});
++				if (vb.first == nullptr) return Spec::Refuse("table: vertex buffer"), TableResult::Native;
++				prepared_vb.buffers[i] = vb.first->Handle();
++				prepared_vb.offsets[i] = vb.second;
++				prepared_vb.sizes[i]   = clamped;
++			}
++		} else {
++			std::array<VertexBufferRange, ShaderVertexInputInfo::RES_MAX> ranges {};
++			uint32_t                                                      range_count = 0;
++			for (uint32_t i = 0; i < count; ++i) {
++				if (vdraw->sizes[i] == 0) continue;
++				ranges[range_count++] = {.base_address = vdraw->addrs[i], .requested_end = vdraw->addrs[i] + vdraw->sizes[i]};
++			}
++			std::sort(ranges.begin(), ranges.begin() + range_count,
++			          [](const VertexBufferRange& l, const VertexBufferRange& r) { return l.base_address < r.base_address; });
++			uint32_t merged_count = 0;
++			for (uint32_t i = 0; i < range_count; ++i) {
++				if (merged_count != 0 && ranges[merged_count - 1].requested_end >= ranges[i].base_address) {
++					ranges[merged_count - 1].requested_end =
++					    std::max(ranges[merged_count - 1].requested_end, ranges[i].requested_end);
++					continue;
++				}
++				ranges[merged_count++] = ranges[i];
++			}
++			const auto merged = std::span(ranges).first(merged_count);
++			for (auto& range: merged) {
++				const uint64_t clamped = Libs::LibKernel::Memory::ClampRangeSizeOrZero(range.base_address, range.RequestedSize());
++				if (clamped == 0) return Spec::Refuse("table: vertex buffer unmapped"), TableResult::Native;
++				range.acquired_end = range.base_address + clamped;
++				std::tie(range.buffer, range.offset) = buffer_cache.ObtainBuffer(range.base_address, clamped, false);
++				region_epochs.fill({UINT64_MAX, 0});
++				if (range.buffer == nullptr) return Spec::Refuse("table: vertex buffer"), TableResult::Native;
++			}
++			for (uint32_t i = 0; i < count; ++i) {
++				const uint64_t size = vdraw->sizes[i];
++				if (size == 0) {
++					if (null_buffer == nullptr) null_buffer = buffer_cache.GetBuffer(NULL_BUFFER_ID).Handle();
++					prepared_vb.buffers[i] = null_buffer;
++					prepared_vb.offsets[i] = 0;
++					prepared_vb.sizes[i]   = 0;
++					continue;
++				}
++				const uint64_t addr = vdraw->addrs[i];
++				const auto     it   = std::ranges::find_if(merged, [&](const VertexBufferRange& r) {
++					return addr >= r.base_address && addr < r.acquired_end;
++				});
++				if (it == merged.end()) return Spec::Refuse("table: vertex buffer range"), TableResult::Native;
++				prepared_vb.buffers[i] = it->buffer->Handle();
++				prepared_vb.offsets[i] = it->offset + addr - it->base_address;
++				prepared_vb.sizes[i]   = std::min(size, it->acquired_end - addr);
++			}
++		}
++	}
+ 	if (buffer_cache.RegistrationEpoch() != registration)
+ 		return LiveCounters::Add(LiveCounters::TableRegistered), Spec::Refuse("table: buffers registered"), TableResult::Native;
+ 	if (spec_state != nullptr && spec_state->refused != nullptr) return TableResult::Native;
+@@ -1946,6 +2280,24 @@ RenderExecutor::TableResult RenderExecutor::TableDraw(CommandBuffer& buffer, Tab
+ 		vk_buffer.pushConstants(pipeline.pipeline_layout, pipeline.push_stages, 0, push_dwords * sizeof(uint32_t),
+ 		                        push_data.dwords.data());
+ 	if (!same_index) vk_buffer.bindIndexBuffer(indices.first->Handle(), indices.second, index_type);
++	if (prepared_vb.count != 0) {
++		bool same_vertex = same_command && emit.vertex_count == prepared_vb.count;
++		for (uint32_t i = 0; same_vertex && i < prepared_vb.count; ++i) {
++			if (emit.vertex_buffers[i] != prepared_vb.buffers[i] ||
++			    emit.vertex_offsets[i] != prepared_vb.offsets[i] ||
++			    emit.vertex_sizes[i] != prepared_vb.sizes[i])
++				same_vertex = false;
++		}
++		if (!same_vertex) {
++			CommitVertexBuffers(vk_buffer, prepared_vb);
++			emit.vertex_count = prepared_vb.count;
++			for (uint32_t i = 0; i < prepared_vb.count; ++i) {
++				emit.vertex_buffers[i] = prepared_vb.buffers[i];
++				emit.vertex_offsets[i] = prepared_vb.offsets[i];
++				emit.vertex_sizes[i]   = prepared_vb.sizes[i];
++			}
++		}
++	}
+ 	if (direct != nullptr && !vertex_arguments) {
+ 		const auto& vertex = *pair.programs[0];
+ 		const auto  word   = [&](int32_t sgpr) {
+@@ -1978,6 +2330,7 @@ RenderExecutor::TableResult RenderExecutor::TableDraw(CommandBuffer& buffer, Tab
+ 	emit.state       = &draw_state;
+ 	emit.pipeline    = &pipeline;
+ 	emit.query_bias  = query_bias;
++	if (!same_command && prepared_vb.count == 0) emit.vertex_count = 0;
+ 	draw_state.Use(m_context.FrameNumber());
+ 	if (indexed) {
+ 		emit.index_base  = index_base;
+@@ -2183,6 +2536,19 @@ void RenderExecutor::TableStore(CommandBuffer& buffer, const DrawRenderState& st
+ 		                                                                             : "stages: no pixel module";
+ 		return refuse(cause, cause);
+ 	}
++	const auto& vs_info = state.vertex_info[0];
++	if (vs_info.buffers_num != 0) {
++		bool valid_vf = vs_info.has_dynamic_vertex_fetch && vs_info.resources_num > 0 &&
++		                vs_info.resources_num <= ShaderVertexInputInfo::RES_MAX &&
++		                vs_info.buffers_num <= ShaderVertexInputInfo::RES_MAX &&
++		                vs_info.fetch_attrib_reg >= 0 &&
++		                vs_info.fetch_attrib_reg + 1 < static_cast<int>(HW::UserSgprInfo::SGPRS_MAX) &&
++		                vs_info.fetch_buffer_reg >= 0 &&
++		                vs_info.fetch_buffer_reg + 1 < static_cast<int>(HW::UserSgprInfo::SGPRS_MAX);
++		for (int i = 0; valid_vf && i < vs_info.resources_num; ++i)
++			if (vs_info.resources_dst[i].attr_id < 0 || vs_info.resources_dst[i].attr_id > 255) valid_vf = false;
++		if (!valid_vf) return refuse("vertex fetch metadata unsupported", "vertex fetch metadata unsupported");
++	}
+ 	auto&       pipelines = m_context.GetPipelineCache();
+ 	const auto& ctx       = buffer.GetRegisters();
+ 	std::vector<uint32_t> key;
+@@ -2273,11 +2639,26 @@ void RenderExecutor::TableStore(CommandBuffer& buffer, const DrawRenderState& st
+ 		pair->static_key  = static_key;
+ 		pair->has_pixel   = state.ps_active;
+ 		pair->code_hashes = {ShaderHashAt(pair->vs), state.ps_active ? ShaderHashAt(pair->ps) : 0};
++		pair->vertex      = {};
++		if (vs_info.buffers_num != 0) {
++			pair->vertex.enabled      = true;
++			pair->vertex.attrib_count = static_cast<uint8_t>(vs_info.resources_num);
++			pair->vertex.attrib_reg   = static_cast<uint8_t>(vs_info.fetch_attrib_reg);
++			pair->vertex.buffer_reg   = static_cast<uint8_t>(vs_info.fetch_buffer_reg);
++			for (int i = 0; i < vs_info.resources_num; ++i) {
++				pair->vertex.semantics[i]    = static_cast<uint8_t>(vs_info.resources_dst[i].attr_id);
++				pair->vertex.format_words[i] = vs_info.resources[i].fields[3] & 0x7ffffu;
++			}
++		}
+ 		TableRuns(*pair);
+ 		TableScoutPublish(*pair);
+ 	}
+-	auto variant = std::ranges::find(pair->variants, table.store_state, &TableVariant::state);
+-	if (variant == pair->variants.end()) variant = pair->variants.insert(variant, {.state = table.store_state});
++	const TableVertexLayout vertex_layout =
++	    vs_info.buffers_num != 0 ? TableBuildVertexLayout(vs_info) : TableVertexLayout {};
++	const uint64_t variant_key =
++	    vs_info.buffers_num != 0 ? (table.store_state ^ vertex_layout.Hash()) : table.store_state;
++	auto variant = std::ranges::find(pair->variants, variant_key, &TableVariant::state);
++	if (variant == pair->variants.end()) variant = pair->variants.insert(variant, {.state = variant_key});
+ 	if (static_key != pair->static_key || state.ps_active != pair->has_pixel) {
+ 		variant->refused = true;
+ 		Spec::Refuse("store: variant refused (static key)");
+@@ -2299,6 +2680,7 @@ void RenderExecutor::TableStore(CommandBuffer& buffer, const DrawRenderState& st
+ 	variant->has_depth      = rendering.depth_stencil_attachment.has_depth;
+ 	variant->has_stencil    = rendering.depth_stencil_attachment.has_stencil;
+ 	variant->fetch_embedded = state.vertex_info[0].has_dynamic_vertex_fetch;
++	variant->vertex_layout  = vertex_layout;
+ 	NativeXprCaptureState(state, rendering, table.store_state, dynamic_state);
+ }
+ 
+@@ -2559,9 +2941,16 @@ bool RenderExecutor::TableXprTry(CommandBuffer& buffer, uint64_t args_addr, uint
+ 		result    = TableResult::Drawn;
+ 		continued = true;
+ 	} else {
+-		const auto& ucfg = buffer.GetUserConfig();
+-		const auto& ctx  = buffer.GetRegisters();
+-		if (ucfg.GetPrimType() == Prospero::PrimitiveType::kTriList && !ctx.HasObjectPrimitiveIdOutput() &&
++		const auto& ucfg      = buffer.GetUserConfig();
++		const auto& ctx       = buffer.GetRegisters();
++		const auto  prim      = ucfg.GetPrimType();
++		const bool  plain_prim = prim == Prospero::PrimitiveType::kTriList ||
++		                         prim == Prospero::PrimitiveType::kTriStrip ||
++		                         prim == Prospero::PrimitiveType::kTriFan ||
++		                         prim == Prospero::PrimitiveType::kLineList ||
++		                         prim == Prospero::PrimitiveType::kLineStrip ||
++		                         prim == Prospero::PrimitiveType::kPointList;
++		if (plain_prim && !ctx.HasObjectPrimitiveIdOutput() &&
+ 		    ctx.GetColorControl().mode <= 1u && (ucfg.GetPrimitiveResetControl() & 0x1u) == 0) {
+ 			m_native_xpr->state_key = NativeXprStateKeyOf(buffer, &m_state_key_cache, m_context_id, m_user_config_id);
+ 			m_table_try_refused     = false;
+@@ -2573,10 +2962,10 @@ bool RenderExecutor::TableXprTry(CommandBuffer& buffer, uint64_t args_addr, uint
+ 			}
+ 		} else {
+ 			Spec::Refuse("xpr: not a plain triangle list");
+-			Spec::Refuse(ucfg.GetPrimType() != Prospero::PrimitiveType::kTriList ? "xpr: plain list (primitive type)"
+-			             : ctx.HasObjectPrimitiveIdOutput()                     ? "xpr: plain list (primitive id)"
+-			             : ctx.GetColorControl().mode > 1u                      ? "xpr: plain list (color control mode)"
+-			                                                                    : "xpr: plain list (primitive reset)");
++			Spec::Refuse(!plain_prim                            ? "xpr: plain list (primitive type)"
++			             : ctx.HasObjectPrimitiveIdOutput()     ? "xpr: plain list (primitive id)"
++			             : ctx.GetColorControl().mode > 1u      ? "xpr: plain list (color control mode)"
++			                                                    : "xpr: plain list (primitive reset)");
+ 		}
+ 	}
+ 	switch (result) {

@@ -23,6 +23,16 @@ if not defined SHOW26_PROFILE_RUN_DIR if exist "C:\Show26Build-909db9\show26\run
     set "SHOW26_PROFILE_RUN_DIR=C:\Show26Build-909db9\show26\run"
 )
 
+if not "%SHOW26_SKIP_PRX_SYNC%"=="1" if defined SHOW26_PROFILE_RUN_DIR if exist "C:\Show26\build\core\libs\libs\libSceAgcDriver.prx" if exist "%SHOW26_PROFILE_RUN_DIR%\libs" (
+    powershell.exe -NoProfile -Command "$src = 'C:\Show26\build\core\libs\libs\libSceAgcDriver.prx'; $dst = Join-Path $env:SHOW26_PROFILE_RUN_DIR 'libs\libSceAgcDriver.prx'; try { $sh = (Get-FileHash -Algorithm SHA256 -LiteralPath $src).Hash; $dh = if (Test-Path -LiteralPath $dst) { (Get-FileHash -Algorithm SHA256 -LiteralPath $dst).Hash } else { '' }; if ($sh -ne $dh) { Copy-Item -Force -LiteralPath $src -Destination $dst; Write-Host ('[SYNC] libSceAgcDriver.prx atualizado -> ' + $sh.Substring(0,16) + ' (' + $dst + ')') } else { Write-Host ('[OK] libSceAgcDriver.prx: ' + $sh.Substring(0,16)) } } catch { Write-Host ('[ERRO] Falha ao sincronizar libSceAgcDriver.prx (feche o jogo se estiver aberto): ' + $_.Exception.Message); exit 1 }"
+    if errorlevel 1 (
+        if "%~1"=="" pause
+        exit /b 1
+    )
+)
+
+if defined KYTY_GPU_SPIN_US echo [CFG] KYTY_GPU_SPIN_US=%KYTY_GPU_SPIN_US%
+
 "%PROFILE_PYTHON%" -B "%RUNNER%" %*
 set "RC=%ERRORLEVEL%"
 

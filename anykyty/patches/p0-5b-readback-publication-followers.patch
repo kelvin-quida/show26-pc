@@ -1,0 +1,707 @@
+diff --git a/core/kyty/graphics/host_gpu/renderer/cache/bufferCache.h b/core/kyty/graphics/host_gpu/renderer/cache/bufferCache.h
+--- a/core/kyty/graphics/host_gpu/renderer/cache/bufferCache.h
++++ b/core/kyty/graphics/host_gpu/renderer/cache/bufferCache.h
+@@ -387,12 +387,20 @@
+ 	void CollectDownloadCopies(const Buffer& buffer, uint64_t vaddr, uint64_t size,
+ 	                           std::vector<vk::BufferCopy>& copies, uint64_t& total_size,
+ 	                           Hitch::BulkStoreCopies* bulk);
++	struct GpuWriteTickInfo {
++		uint64_t latest      = 0;
++		bool     written     = false;
++		bool     unknown     = false;
++		bool     uncommitted = false;
++	};
++	[[nodiscard]] GpuWriteTickInfo LatestGpuWriteInfo(uint64_t begin, uint64_t end) const;
+ 	struct ReadbackQueueRead;
+ 	[[nodiscard]] Hitch::InlineReason StartReadbackQueueRead(const Buffer& buffer, uint64_t vaddr, uint64_t size,
+ 	                                                        uint64_t pages_begin, uint64_t pages_end,
+ 	                                                        ReadbackQueueRead& read, bool followers,
+ 	                                                        bool copy_fix, bool prewait,
+-	                                                        Hitch::BulkStoreCopies* bulk = nullptr);
++	                                                        Hitch::BulkStoreCopies* bulk = nullptr,
++	                                                        const GpuWriteTickInfo* precomputed = nullptr);
+ 	struct GuestReadPage {
+ 		uint64_t page = 0;
+ 		uint64_t read = 0;
+@@ -557,6 +565,7 @@
+ 		};
+ 		std::vector<Follower> followers;
+ 	};
++	void UnmarkCleanFollowerPages(std::span<const ReadbackQueueRead::Follower> followers, bool copy_fix);
+ 	struct MirrorLine {
+ 		uint32_t slot       = 0;
+ 		uint64_t tick       = 0;
+diff --git a/core/kyty/graphics/host_gpu/renderer/cache/bufferCache.cpp b/core/kyty/graphics/host_gpu/renderer/cache/bufferCache.cpp
+--- a/core/kyty/graphics/host_gpu/renderer/cache/bufferCache.cpp
++++ b/core/kyty/graphics/host_gpu/renderer/cache/bufferCache.cpp
+@@ -159,6 +159,16 @@
+ 	std::atomic<uint64_t> write_fault_other_bytes {0};
+ 	std::atomic<uint64_t> followers_read {0};
+ 	std::atomic<uint64_t> followers_write {0};
++	struct PubPhaseStats {
++		std::atomic<uint64_t> count {0};
++		std::atomic<uint64_t> ns {0};
++		std::atomic<uint64_t> max_ns {0};
++	};
++	PubPhaseStats pub_join;
++	PubPhaseStats pub_prio;
++	PubPhaseStats pub_copy;
++	PubPhaseStats pub_rel_wait;
++	PubPhaseStats pub_rel_exec;
+ };
+ 
+ ReadbackStats g_readback_stats;
+@@ -225,6 +235,18 @@
+ 	total.fetch_add(static_cast<uint64_t>(end - begin), std::memory_order_relaxed);
+ }
+ 
++void NotePubPhase(ReadbackStats::PubPhaseStats& phase, int64_t begin, int64_t end) {
++	if (end <= begin) {
++		return;
++	}
++	const auto dt = static_cast<uint64_t>(end - begin);
++	phase.count.fetch_add(1, std::memory_order_relaxed);
++	phase.ns.fetch_add(dt, std::memory_order_relaxed);
++	auto cur = phase.max_ns.load(std::memory_order_relaxed);
++	while (dt > cur && !phase.max_ns.compare_exchange_weak(cur, dt, std::memory_order_relaxed)) {
++	}
++}
++
+ enum ReadbackCause : size_t { CauseReadFault = 0, CauseWriteFault = 1, CauseOther = 2 };
+ enum ReadbackPath : size_t { PathQueue = 0, PathInline = 1, PathNoCopy = 2, PathAnswered = 3 };
+ 
+@@ -238,6 +260,42 @@
+ 		return enabled;
+ 	}();
+ 	return on;
++}
++
++size_t ReadbackMaxFollowers() {
++	static const size_t limit = [] {
++		const char* value = std::getenv("KYTY_READBACK_MAX_FOLLOWERS");
++		size_t      max_n = 0;
++		if (value != nullptr && value[0] != '\0') {
++			char*      end    = nullptr;
++			const auto parsed = std::strtoull(value, &end, 10);
++			if (end != value && *end == '\0') {
++				max_n = static_cast<size_t>(std::min<unsigned long long>(parsed, 512));
++			}
++		}
++		::Log::WriteToConsoleAndLog(fmt::format(
++		    "[kyty-readback] max followers: {} (KYTY_READBACK_MAX_FOLLOWERS, 0=unlimited)\n", max_n));
++		return max_n;
++	}();
++	return limit;
++}
++
++uint64_t ReadbackMaxFollowerBytes() {
++	static const uint64_t limit = [] {
++		const char* value     = std::getenv("KYTY_READBACK_MAX_FOLLOWER_BYTES");
++		uint64_t    max_bytes = 0;
++		if (value != nullptr && value[0] != '\0') {
++			char*      end    = nullptr;
++			const auto parsed = std::strtoull(value, &end, 10);
++			if (end != value && *end == '\0') {
++				max_bytes = parsed;
++			}
++		}
++		::Log::WriteToConsoleAndLog(fmt::format(
++		    "[kyty-readback] max follower bytes: {} (KYTY_READBACK_MAX_FOLLOWER_BYTES, 0=unlimited)\n", max_bytes));
++		return max_bytes;
++	}();
++	return limit;
+ }
+ 
+ struct WriteBlockStats {
+@@ -559,6 +617,8 @@
+       m_device_buffer(graphics, scheduler, MemoryUsage::DeviceLocal, 128 * MiB),
+       m_texture_cache(texture_cache) {
+ 	(void)ReadbackWriteFollowers();
++	(void)ReadbackMaxFollowers();
++	(void)ReadbackMaxFollowerBytes();
+ 	static const bool logged_copy_fix = [] {
+ 		::Log::WriteToConsoleAndLog(Common::RuntimeSwitches::On(Common::RuntimeSwitches::Switch::ReadbackCopyQueueFix)
+ 		    ? "[kyty-readback] copy-queue fix: on\n" : "[kyty-readback] copy-queue fix: off\n");
+@@ -1055,6 +1115,80 @@
+ 	    no_copy, answered, on_gpu, beside, unsent, running, done, unknown, f_read, f_write,
+ 	    ReadbackWriteFollowers() ? "on" : "off", Hitch::FormatWaitDetails(waits),
+ 	    bulk_reads, bulk_full_pages, bulk_inside, bulk_outside));
++	const auto take_phase = [](ReadbackStats::PubPhaseStats& phase) {
++		struct Snapshot {
++			uint64_t count = 0;
++			double   ms    = 0.0;
++			double   max   = 0.0;
++		};
++		return Snapshot {
++		    .count = phase.count.exchange(0, std::memory_order_relaxed),
++		    .ms    = static_cast<double>(phase.ns.exchange(0, std::memory_order_relaxed)) / 1e6,
++		    .max   = static_cast<double>(phase.max_ns.exchange(0, std::memory_order_relaxed)) / 1e6,
++		};
++	};
++	const auto p_join     = take_phase(stats.pub_join);
++	const auto p_prio     = take_phase(stats.pub_prio);
++	const auto p_copy     = take_phase(stats.pub_copy);
++	const auto p_rel_wait = take_phase(stats.pub_rel_wait);
++	const auto p_rel_exec = take_phase(stats.pub_rel_exec);
++	if (p_join.count + p_prio.count + p_copy.count + p_rel_wait.count + p_rel_exec.count != 0) {
++		::Log::WriteToConsoleAndLog(fmt::format(
++		    "[kyty-readback-pub] summary of the last {:.0f} s: join {} ({:.1f} ms, max {:.2f} ms), "
++		    "prio {} ({:.1f} ms, max {:.2f} ms), copy {} ({:.1f} ms, max {:.2f} ms), "
++		    "rel_wait {} ({:.1f} ms, max {:.2f} ms), rel_exec {} ({:.1f} ms, max {:.2f} ms)\n",
++		    seconds(static_cast<uint64_t>(now - last)),
++		    p_join.count, p_join.ms, p_join.max,
++		    p_prio.count, p_prio.ms, p_prio.max,
++		    p_copy.count, p_copy.ms, p_copy.max,
++		    p_rel_wait.count, p_rel_wait.ms, p_rel_wait.max,
++		    p_rel_exec.count, p_rel_exec.ms, p_rel_exec.max));
++	}
++}
++
++BufferCache::GpuWriteTickInfo BufferCache::LatestGpuWriteInfo(uint64_t begin, uint64_t end) const {
++	GpuWriteTickInfo info;
++	info.latest = m_device_address_tick;
++	m_gpu_modified_ranges.ForEachInRange(begin, end - begin, [&](uint64_t start, uint64_t finish) {
++		const auto tick = m_write_ticks.Latest(start, finish);
++		info.unknown |= tick == UINT64_MAX;
++		if (tick != UINT64_MAX) {
++			info.latest = std::max(info.latest, tick);
++		}
++		info.written = true;
++		for (const auto& [pending, bytes]: m_pending_writes) {
++			info.uncommitted |= pending < finish && start < pending + bytes;
++		}
++	});
++	return info;
++}
++
++void BufferCache::UnmarkCleanFollowerPages(std::span<const ReadbackQueueRead::Follower> followers, bool copy_fix) {
++	(void)copy_fix;
++	uint64_t run_begin = 0;
++	uint64_t run_end   = 0;
++	for (const auto& follower: followers) {
++		const auto page  = follower.page;
++		const bool clean = m_memory_tracker.IsRegionGpuModified(page, TRACKER_PAGE_SIZE) &&
++		                   !m_gpu_modified_ranges.Intersects(page, TRACKER_PAGE_SIZE) &&
++		                   !HasInFlightReadback(page, page + TRACKER_PAGE_SIZE);
++		if (!clean) {
++			continue;
++		}
++		if (run_end == 0) {
++			run_begin = page;
++			run_end   = page + TRACKER_PAGE_SIZE;
++		} else if (page == run_end) {
++			run_end += TRACKER_PAGE_SIZE;
++		} else {
++			UnmarkGpuModified(run_begin, run_end - run_begin);
++			run_begin = page;
++			run_end   = page + TRACKER_PAGE_SIZE;
++		}
++	}
++	if (run_end != 0) {
++		UnmarkGpuModified(run_begin, run_end - run_begin);
++	}
+ }
+ 
+ void BufferCache::ReadMemoryAsyncTimed(uint64_t vaddr, uint64_t size, bool is_write, bool guest_fault,
+@@ -1071,6 +1205,7 @@
+ 	auto* const measured_bulk = bulk.store.size != 0 ? &bulk : nullptr;
+ 	ReadbackPublications::Ticket join;
+ 	bool              prewait = true;
++	bool              write_age_recorded = false;
+ 	const bool        copy_fix = Common::RuntimeSwitches::On(Common::RuntimeSwitches::Switch::ReadbackCopyQueueFix);
+ 	const bool        ordered        = command_processor;
+ 	const bool        readback_queue = !command_processor || ordered;
+@@ -1130,18 +1265,30 @@
+ 			producer = in_place;
+ 			tick = std::max(tick, in_place);
+ 		}
+-		const auto latest_write = m_write_ticks.Latest(pages_begin, pages_end);
++		const auto write_info = LatestGpuWriteInfo(pages_begin, pages_end);
+ 		const bool guest_read  = guest_fault && !is_write;
+ 		const bool guest_write = guest_fault && is_write;
+ 		const bool on_gpu_bytes = (guest_read || guest_write) && !command_processor &&
+ 		                          m_gpu_modified_ranges.Intersects(vaddr, size);
+ 		const bool write_followers = guest_write && !command_processor && ReadbackWriteFollowers();
++		if (guest_write && !command_processor && !write_age_recorded) {
++			write_age_recorded = true;
++			const auto age = (write_info.unknown || !write_info.written) ? 3u
++			                 : (write_info.uncommitted || write_info.latest > m_scheduler.SubmittedTick()) ? 0u
++			                 : !m_scheduler.IsFree(write_info.latest) ? 1u
++			                                                          : 2u;
++			causes.write_age[age].fetch_add(1, std::memory_order_relaxed);
++		}
+ 		const auto inline_reason = tick == 0 && readback_queue
+ 		    ? StartReadbackQueueRead(buffer, vaddr, read_size, pages_begin, pages_end, queue_read,
+-		                             guest_read || write_followers, copy_fix, prewait, measured_bulk)
++		                             guest_read || write_followers, copy_fix, prewait,
++		                             measured_bulk, &write_info)
+ 		    : Hitch::InlineReason::Other;
+ 		if (queue_read.prewait_tick != 0) return;
+-		NoteReadbackWait(pages_begin, pages_end, false, latest_write >= m_scheduler.CurrentTick());
++		const bool drained = write_info.uncommitted ||
++		                     (!write_info.unknown && write_info.written &&
++		                      write_info.latest >= m_scheduler.CurrentTick());
++		NoteReadbackWait(pages_begin, pages_end, false, drained);
+ 		if (guest_read && !command_processor) {
+ 			(on_gpu_bytes ? g_readback_stats.other_gpu_bytes : g_readback_stats.other_false_sharing)
+ 			    .fetch_add(1, std::memory_order_relaxed);
+@@ -1149,11 +1296,6 @@
+ 		if (guest_write && !command_processor) {
+ 			(on_gpu_bytes ? causes.write_fault_gpu_bytes : causes.write_fault_other_bytes)
+ 			    .fetch_add(1, std::memory_order_relaxed);
+-			const auto age = latest_write == UINT64_MAX                ? 3u
+-			                 : latest_write > m_scheduler.SubmittedTick() ? 0u
+-			                 : !m_scheduler.IsFree(latest_write)          ? 1u
+-			                                                              : 2u;
+-			causes.write_age[age].fetch_add(1, std::memory_order_relaxed);
+ 		}
+ 		if (inline_reason == Hitch::InlineReason::None) {
+ 			tick = queue_read.recorded;
+@@ -1163,8 +1305,9 @@
+ 			m_inflight_readbacks.push_back({pages_begin, pages_end, recorded});
+ 			tick = std::max(tick, recorded);
+ 			has_inline_copy = true;
+-			if (latest_write < recorded) {
+-				producer = std::max(producer, latest_write);
++			if (!write_info.unknown && write_info.written && !write_info.uncommitted &&
++			    write_info.latest < recorded) {
++				producer = std::max(producer, write_info.latest);
+ 			}
+ 			if (!command_processor) {
+ 				g_hitch_totals.inline_reasons[static_cast<size_t>(inline_reason)].fetch_add(1, std::memory_order_relaxed);
+@@ -1181,8 +1324,10 @@
+ 		if (tick == 0) {
+ 			const auto release_start = SteadyNs();
+ 			ReleaseReadback(vaddr, size, pages_begin, pages_end, 0, is_write, copy_fix);
++			const auto release_end = SteadyNs();
+ 			if (!command_processor) {
+-				NoteReadbackDuration(g_hitch_totals.publication_ns, release_start, SteadyNs());
++				NoteReadbackDuration(g_hitch_totals.publication_ns, release_start, release_end);
++				NotePubPhase(causes.pub_rel_exec, release_start, release_end);
+ 			}
+ 			return;
+ 		}
+@@ -1201,8 +1346,10 @@
+ 			const auto join_start = SteadyNs();
+ 			join->Wait();
+ 			join.reset();
++			const auto join_end = SteadyNs();
+ 			if (!command_processor) {
+-				NoteReadbackDuration(g_hitch_totals.publication_ns, join_start, SteadyNs());
++				NoteReadbackDuration(g_hitch_totals.publication_ns, join_start, join_end);
++				NotePubPhase(split.pub_join, join_start, join_end);
+ 			}
+ 		} else if (queue_read.prewait_tick != 0) {
+ 			const auto producer_start = SteadyNs();
+@@ -1228,12 +1375,31 @@
+ 			g_readback_replay.begin     = vaddr;
+ 			g_readback_replay.end       = vaddr + read_size;
+ 			split.released_async.fetch_add(1, std::memory_order_relaxed);
+-		} else {
+-			gpu.SendReadbackCommandSync(std::move(operation));
+-		}
++			const auto release_end = SteadyNs();
++			note_split(split.other_release_ns, release_start);
++			if (!command_processor) {
++				NoteReadbackDuration(g_hitch_totals.publication_ns, release_start, release_end);
++			}
++			return;
++		}
++		int64_t exec_start = 0;
++		int64_t exec_end   = 0;
++		{
++			VramStallScope release_trace("readback_release_sync", read_size);
++			gpu.SendReadbackCommandSync([&] {
++				exec_start = SteadyNs();
++				operation();
++				exec_end = SteadyNs();
++			});
++		}
++		const auto release_end = SteadyNs();
+ 		note_split(split.other_release_ns, release_start);
+ 		if (!command_processor) {
+-			NoteReadbackDuration(g_hitch_totals.publication_ns, release_start, SteadyNs());
++			NoteReadbackDuration(g_hitch_totals.publication_ns, release_start, release_end);
++			if (exec_start != 0 && exec_end != 0) {
++				NotePubPhase(split.pub_rel_wait, release_start, exec_start);
++				NotePubPhase(split.pub_rel_exec, exec_start, exec_end);
++			}
+ 		}
+ 	};
+ 	const auto wait_start = SteadyNs();
+@@ -1245,8 +1411,8 @@
+ 			if (completion) {
+ 				m_copy_publications.Remove(completion);
+ 				ReleaseReadback(vaddr, size, pages_begin, pages_end, 0, is_write, true);
+-				for (const auto& follower: followers) {
+-					UnmarkPagesWithoutGpuBytes(follower.page, TRACKER_PAGE_SIZE);
++				if (!followers.empty()) {
++					UnmarkCleanFollowerPages(followers, true);
+ 				}
+ 				return;
+ 			}
+@@ -1272,12 +1438,7 @@
+ 					       readback.end - readback.begin == TRACKER_PAGE_SIZE &&
+ 					       std::binary_search(pages.begin(), pages.end(), readback.begin);
+ 				});
+-				for (const auto& follower: followers) {
+-					if (!HasInFlightReadback(follower.page, follower.page + TRACKER_PAGE_SIZE) &&
+-					    !m_gpu_modified_ranges.Intersects(follower.page, TRACKER_PAGE_SIZE)) {
+-						UnmarkGpuModified(follower.page, TRACKER_PAGE_SIZE);
+-					}
+-				}
++				UnmarkCleanFollowerPages(followers, false);
+ 			}
+ 		});
+ 	} else {
+@@ -1294,8 +1455,10 @@
+ 			                     inline_start, publish_start);
+ 		}
+ 		m_scheduler.WaitPriorityOperations(tick);
++		const auto publish_end = SteadyNs();
+ 		if (!command_processor) {
+-			NoteReadbackDuration(g_hitch_totals.publication_ns, publish_start, SteadyNs());
++			NoteReadbackDuration(g_hitch_totals.publication_ns, publish_start, publish_end);
++			NotePubPhase(split.pub_prio, publish_start, publish_end);
+ 		}
+ 		note_split(split.other_wait_ns, wait_start);
+ 		release([this, vaddr, size, pages_begin, pages_end, tick, is_write, copy_fix] {
+@@ -1338,8 +1501,10 @@
+ 
+ Hitch::InlineReason BufferCache::StartReadbackQueueRead(const Buffer& buffer, uint64_t vaddr, uint64_t size,
+                                                        uint64_t pages_begin, uint64_t pages_end,
+-                                                       ReadbackQueueRead& read, bool followers, bool copy_fix,
+-                                                       bool prewait, Hitch::BulkStoreCopies* bulk) {
++                                                       ReadbackQueueRead& read, bool followers,
++                                                       bool copy_fix, bool prewait,
++                                                       Hitch::BulkStoreCopies* bulk,
++                                                       const GpuWriteTickInfo* precomputed) {
+ 	using Hitch::InlineReason;
+ 	if (!m_graphics.readback_queue) {
+ 		return ReadbackQueueFallback(false, false);
+@@ -1347,31 +1512,19 @@
+ 	if (m_device_address_pending) {
+ 		return InlineReason::WriterPending;
+ 	}
+-	uint64_t needed  = m_device_address_tick;
+-	bool     unknown = false;
+-	bool     uncommitted = false;
+-	bool     written = false;
+-	m_gpu_modified_ranges.ForEachInRange(pages_begin, pages_end - pages_begin, [&](uint64_t start,
+-	                                                                              uint64_t end) {
+-		const auto latest = m_write_ticks.Latest(start, end);
+-		unknown |= latest == UINT64_MAX;
+-		needed  = std::max(needed, latest);
+-		written = true;
+-		for (const auto& [pending, bytes]: m_pending_writes) {
+-			uncommitted |= pending < end && start < pending + bytes;
+-		}
+-	});
+-	if (uncommitted) {
++	const auto info = precomputed != nullptr ? *precomputed : LatestGpuWriteInfo(pages_begin, pages_end);
++	uint64_t   needed = info.latest;
++	if (info.uncommitted) {
+ 		return InlineReason::WriterPending;
+ 	}
+-	if (unknown) {
++	if (info.unknown) {
+ 		return InlineReason::UnknownWriter;
+ 	}
+-	if (!written) {
++	if (!info.written) {
+ 		return InlineReason::Other;
+ 	}
+-	if (needed > m_scheduler.SubmittedTick()) {
+-		return needed >= m_scheduler.CurrentTick() ? InlineReason::OpenBatch : InlineReason::WriterPending;
++	if (needed >= m_scheduler.CurrentTick()) {
++		return InlineReason::OpenBatch;
+ 	}
+ 	ReadbackQueueSlot* slot = nullptr;
+ 	for (auto& candidate: m_readback_slots) {
+@@ -1383,8 +1536,11 @@
+ 	if (slot == nullptr) {
+ 		return ReadbackQueueFallback(true, false);
+ 	}
+-	if (copy_fix && prewait && !m_scheduler.IsFree(needed)) {
++	if (copy_fix && prewait && (needed > m_scheduler.SubmittedTick() || !m_scheduler.IsFree(needed))) {
+ 		read.prewait_tick = needed;
++		return InlineReason::WriterPending;
++	}
++	if (needed > m_scheduler.SubmittedTick() && !m_scheduler.IsFree(needed)) {
+ 		return InlineReason::WriterPending;
+ 	}
+ 	read.copies.clear();
+@@ -1395,35 +1551,37 @@
+ 		return InlineReason::Other;
+ 	}
+ 	if (followers) {
++		const size_t   max_followers      = ReadbackMaxFollowers();
++		const uint64_t max_follower_bytes = ReadbackMaxFollowerBytes();
++		const bool     write_pages        = ReadbackWriteFollowers();
+ 		std::erase_if(m_guest_read_pages, [&](const GuestReadPage& entry) {
+ 			return entry.read + GuestReadPageLifetime < m_guest_reads;
+ 		});
+-		const bool write_pages = ReadbackWriteFollowers();
+ 		if (write_pages) {
+ 			std::erase_if(m_guest_write_pages, [&](const GuestReadPage& entry) {
+ 				return entry.read + GuestReadPageLifetime < m_guest_writes;
+ 			});
+ 		}
+-		const auto read_count = m_guest_read_pages.size();
+-		const auto candidates = read_count + (write_pages ? m_guest_write_pages.size() : 0);
+-		for (size_t candidate = 0; candidate < candidates; candidate++) {
+-			const bool from_write = candidate >= read_count;
+-			const auto page = from_write ? m_guest_write_pages[candidate - read_count].page
+-			                             : m_guest_read_pages[candidate].page;
+-			const auto end  = page + TRACKER_PAGE_SIZE;
++		uint64_t follower_bytes = 0;
++		const auto try_add_follower = [&](uint64_t page, bool from_write) -> bool {
++			if ((max_followers != 0 && read.followers.size() >= max_followers) ||
++			    (max_follower_bytes != 0 && follower_bytes >= max_follower_bytes)) {
++				return false;
++			}
++			const auto end = page + TRACKER_PAGE_SIZE;
+ 			if ((page < pages_end && pages_begin < end) ||
+ 			    !m_gpu_modified_ranges.Intersects(page, TRACKER_PAGE_SIZE) ||
+ 			    HasInFlightReadback(page, end) ||
+ 			    m_texture_cache.IsRegionGpuModified(page, TRACKER_PAGE_SIZE)) {
+-				continue;
++				return true;
+ 			}
+ 			const auto* owner = m_page_table.Find(page >> PageTable::kPageBits);
+ 			if (owner == nullptr || !*owner) {
+-				continue;
++				return true;
+ 			}
+ 			const auto& other = m_slot_buffers[*owner];
+ 			if (!other.IsInBounds(page, TRACKER_PAGE_SIZE)) {
+-				continue;
++				return true;
+ 			}
+ 			uint64_t latest       = m_device_address_tick;
+ 			bool     page_unknown = false;
+@@ -1439,14 +1597,16 @@
+ 			                                     });
+ 			if (page_unknown || latest > m_scheduler.SubmittedTick() ||
+ 			    (latest > needed && !m_scheduler.IsFree(latest))) {
+-				continue;
+-			}
+-			auto& follower = read.followers.emplace_back();
++				return true;
++			}
++			const auto before_bytes = read.total_size;
++			auto&      follower     = read.followers.emplace_back();
+ 			CollectDownloadCopies(other, page, TRACKER_PAGE_SIZE, follower.copies, read.total_size, bulk);
+ 			if (follower.copies.empty()) {
+ 				read.followers.pop_back();
+-				continue;
+-			}
++				return true;
++			}
++			follower_bytes += read.total_size - before_bytes;
+ 			follower.page           = page;
+ 			follower.buffer_address = other.CpuAddress();
+ 			follower.source         = other.Handle();
+@@ -1454,6 +1614,49 @@
+ 			(from_write ? g_readback_stats.followers_write : g_readback_stats.followers_read)
+ 			    .fetch_add(1, std::memory_order_relaxed);
+ 			g_hitch_totals.follower_pages.fetch_add(1, std::memory_order_relaxed);
++			return true;
++		};
++		if (max_followers == 0 && max_follower_bytes == 0) {
++			for (const auto& entry: m_guest_read_pages) {
++				try_add_follower(entry.page, false);
++			}
++			if (write_pages) {
++				for (const auto& entry: m_guest_write_pages) {
++					try_add_follower(entry.page, true);
++				}
++			}
++		} else {
++			struct FollowerCandidate {
++				uint64_t page       = 0;
++				uint64_t age        = 0;
++				bool     from_write = false;
++			};
++			std::vector<FollowerCandidate> candidates;
++			candidates.reserve(m_guest_read_pages.size() + (write_pages ? m_guest_write_pages.size() : 0));
++			for (const auto& entry: m_guest_read_pages) {
++				candidates.push_back({entry.page, m_guest_reads - entry.read, false});
++			}
++			if (write_pages) {
++				for (const auto& entry: m_guest_write_pages) {
++					candidates.push_back({entry.page, m_guest_writes - entry.read, true});
++				}
++			}
++			std::sort(candidates.begin(), candidates.end(),
++			          [](const FollowerCandidate& a, const FollowerCandidate& b) {
++				          if (a.age != b.age) return a.age < b.age;
++				          return !a.from_write && b.from_write;
++			          });
++			for (const auto& candidate: candidates) {
++				if (!try_add_follower(candidate.page, candidate.from_write)) {
++					break;
++				}
++			}
++		}
++		if (read.followers.size() > 1) {
++			std::sort(read.followers.begin(), read.followers.end(),
++			          [](const ReadbackQueueRead::Follower& a, const ReadbackQueueRead::Follower& b) {
++				          return a.page < b.page;
++			          });
+ 		}
+ 	}
+ 	const Common::ScopedLock slot_lock(slot->mutex);
+@@ -1548,8 +1751,22 @@
+ 	if (copy_fix) {
+ 		read.completion = std::make_shared<ReadbackPublications::Completion>();
+ 		m_copy_publications.Add(pages_begin, pages_end, read.completion);
++		uint64_t run_begin = 0;
++		uint64_t run_end   = 0;
+ 		for (const auto& follower: read.followers) {
+-			m_copy_publications.Add(follower.page, follower.page + TRACKER_PAGE_SIZE, read.completion);
++			if (run_end == 0) {
++				run_begin = follower.page;
++				run_end   = follower.page + TRACKER_PAGE_SIZE;
++			} else if (follower.page == run_end) {
++				run_end += TRACKER_PAGE_SIZE;
++			} else {
++				m_copy_publications.Add(run_begin, run_end, read.completion);
++				run_begin = follower.page;
++				run_end   = follower.page + TRACKER_PAGE_SIZE;
++			}
++		}
++		if (run_end != 0) {
++			m_copy_publications.Add(run_begin, run_end, read.completion);
+ 		}
+ 		m_scheduler.DeferHostOperation([completion = read.completion] { completion->Wait(); }, true);
+ 		return InlineReason::None;
+@@ -1602,6 +1819,7 @@
+ 	}
+ 	const auto publish_start = measure_wait ? SteadyNs() : 0;
+ 	m_scheduler.WaitPriorityOperations(read.needed);
++	const auto memcpy_start = measure_wait ? SteadyNs() : 0;
+ 	queue.staging->Invalidate(0, read.total_size);
+ 	const auto* mapped = queue.staging->Mapped().data();
+ 	for (const auto& copy: read.copies) {
+@@ -1614,6 +1832,7 @@
+ 			                                      mapped + copy.dstOffset, copy.size);
+ 		}
+ 	}
++	const auto memcpy_end = measure_wait ? SteadyNs() : 0;
+ 	read.slot->busy.store(false, std::memory_order_release);
+ 	if (read.completion) {
+ 		read.completion->Publish();
+@@ -1622,9 +1841,12 @@
+ 		read.published->notify_all();
+ 	}
+ 	if (measure_wait) {
++		const auto finish_end = SteadyNs();
+ 		NoteReadbackDuration(g_hitch_totals.producer_ns, producer_start, copy_start);
+ 		NoteReadbackDuration(g_hitch_totals.copy_ns, copy_start, publish_start);
+-		NoteReadbackDuration(g_hitch_totals.publication_ns, publish_start, SteadyNs());
++		NoteReadbackDuration(g_hitch_totals.publication_ns, publish_start, finish_end);
++		NotePubPhase(g_readback_stats.pub_prio, publish_start, memcpy_start);
++		NotePubPhase(g_readback_stats.pub_copy, memcpy_start, memcpy_end);
+ 	}
+ }
+ 
+diff --git a/core/libs/prx/libSceAgcDriver/KytyShim/tests/ReadbackWriteFollowers.cpp b/core/libs/prx/libSceAgcDriver/KytyShim/tests/ReadbackWriteFollowers.cpp
+--- a/core/libs/prx/libSceAgcDriver/KytyShim/tests/ReadbackWriteFollowers.cpp
++++ b/core/libs/prx/libSceAgcDriver/KytyShim/tests/ReadbackWriteFollowers.cpp
+@@ -22,10 +22,17 @@
+ 
+ struct ReadbackFollowersTestAccess {
+ 	using QueueRead = BufferCache::ReadbackQueueRead;
+-
+-	static uint64_t Readbacks(const BufferCache& cache) { return cache.m_readback_count; }
+-	static size_t   WritePages(const BufferCache& cache) { return cache.m_guest_write_pages.size(); }
+-	static void     DiscardGpuWrites(BufferCache& cache, uint64_t address, uint64_t size) {
++	using WriteInfo = BufferCache::GpuWriteTickInfo;
++
++	static uint64_t  Readbacks(const BufferCache& cache) { return cache.m_readback_count; }
++	static size_t    WritePages(const BufferCache& cache) { return cache.m_guest_write_pages.size(); }
++	static WriteInfo LatestWriteInfo(const BufferCache& cache, uint64_t begin, uint64_t end) {
++		return cache.LatestGpuWriteInfo(begin, end);
++	}
++	static void NoteReadPage(BufferCache& cache, uint64_t page) {
++		cache.NoteGuestReadPages(page, page + TRACKER_PAGE_SIZE);
++	}
++	static void DiscardGpuWrites(BufferCache& cache, uint64_t address, uint64_t size) {
+ 		cache.DiscardGpuWrites(address, size);
+ 	}
+ 
+@@ -271,6 +278,73 @@
+ 			}
+ 		}
+ 
++		// Check P0.5-A: LatestGpuWriteInfo reports partial-page GPU writes accurately (not UINT64_MAX).
++		GpuWrite(cache, a, 0x80808080u);
++		Submit(scheduler, cache, true);
++		const auto partial_info = Access::LatestWriteInfo(cache, a, a + Page);
++		Require(partial_info.written && !partial_info.unknown && !partial_info.uncommitted &&
++		            partial_info.latest < scheduler.CurrentTick(),
++		        "P0.5-A: LatestGpuWriteInfo failed on a partially written page");
++		Access::DiscardGpuWrites(cache, a, Page);
++
++		// Check P0.5-B: with write followers on, a write fault also cleans m_guest_read_pages as followers to prevent
++		// much costlier future read faults; with write followers off, read_page stays GPU-modified.
++		const auto read_page = base + Block + Page;
++		Access::NoteReadPage(cache, read_page);
++		GpuWrite(cache, a, 0x81818181u);
++		GpuWrite(cache, read_page, 0x82828282u);
++		Submit(scheduler, cache, true);
++		cache.InvalidateFaultedPage(a + 8);
++		RequireBacking(a, 0x81818181u, "P0.5-B, A");
++		if (followers) {
++			Require(!cache.IsRegionGpuModified(read_page, Page),
++			        "P0.5-B: write fault did not clean m_guest_read_pages follower with write followers on");
++			RequireBacking(read_page, 0x82828282u, "P0.5-B, read_page");
++		} else {
++			Require(cache.IsRegionGpuModified(read_page, Page),
++			        "P0.5-B: write fault cleaned m_guest_read_pages follower with write followers off");
++		}
++		Access::DiscardGpuWrites(cache, read_page, Page);
++
++		// Check P0.5-C: contiguous write-follower pages coalesce cleanly while skipping a newer unsubmitted page.
++		if (followers) {
++			const auto c0 = base + 2 * Block;
++			const auto c1 = c0 + Page;
++			const auto c2 = c1 + Page;
++			struct FollowerCleanup {
++				BufferCache& cache;
++				uint64_t     c0, c1, c2;
++				~FollowerCleanup() {
++					Access::DiscardGpuWrites(cache, c0, Page);
++					Access::DiscardGpuWrites(cache, c1, Page);
++					Access::DiscardGpuWrites(cache, c2, Page);
++				}
++			} follower_cleanup {cache, c0, c1, c2};
++			GpuWrite(cache, c0, 0x90909090u);
++			GpuWrite(cache, c1, 0x90909090u);
++			GpuWrite(cache, c2, 0x90909090u);
++			Submit(scheduler, cache, true);
++			cache.InvalidateFaultedPage(c0 + 8);
++			cache.InvalidateFaultedPage(c1 + 8);
++			cache.InvalidateFaultedPage(c2 + 8);
++			GpuWrite(cache, a, 0x91919191u);
++			GpuWrite(cache, c0, 0x92929292u);
++			GpuWrite(cache, c1, 0x93939393u);
++			GpuWrite(cache, c2, 0x94949494u);
++			Submit(scheduler, cache, true);
++			GpuWrite(cache, c1, 0x95959595u);
++			cache.InvalidateFaultedPage(a + 8);
++			RequireBacking(a, 0x91919191u, "P0.5-C, A");
++			Require(!cache.IsRegionGpuModified(c0, Page) && !cache.IsRegionGpuModified(c2, Page),
++			        "P0.5-C: clean contiguous follower pages c0/c2 were not released");
++			RequireBacking(c0, 0x92929292u, "P0.5-C, c0");
++			RequireBacking(c2, 0x94949494u, "P0.5-C, c2");
++			Require(cache.IsRegionGpuModified(c1, Page),
++			        "P0.5-C: follower page c1 with a newer unsubmitted write was released");
++			cache.InvalidateFaultedPage(c1 + 8);
++			RequireBacking(c1, 0x95959595u, "P0.5-C, c1");
++		}
++
+ 		std::printf("write followers %s: round 2 released B %s, B's own fault read back %llu time(s); stale-data guards held; readbacks in all %llu\n",
+ 		            followers ? "on" : "off", b_released ? "with A's copy" : "only by its own readback",
+ 		            static_cast<unsigned long long>(b_readbacks), static_cast<unsigned long long>(Access::Readbacks(cache)));

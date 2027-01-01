@@ -1,0 +1,157 @@
+diff --git a/core/kyty/graphics/shader/recompiler/backend/spirv/spirvEmitterMemory.cpp b/core/kyty/graphics/shader/recompiler/backend/spirv/spirvEmitterMemory.cpp
+index edf395b..fa6493d 100644
+--- a/core/kyty/graphics/shader/recompiler/backend/spirv/spirvEmitterMemory.cpp
++++ b/core/kyty/graphics/shader/recompiler/backend/spirv/spirvEmitterMemory.cpp
+@@ -573,15 +573,18 @@ uint32_t BufferIndexInBounds(ValueEmitContext& ctx, const IR::Inst& inst,
+ 		const auto stride          = BufferStrideValue(state, mem, buffer.packed_stride);
+ 		const auto arg_index       = ctx.Arg(inst, 1);
+ 		const auto original_offset = ctx.Arg(inst, 2);
+-		const auto oob_bits        = Binary(state, spv::OpBitwiseAnd, TypeU32(state),
+-		                                    state.table_buffer_words[mem.resource],
+-		                                    ConstantU32(state, 3u << 28u));
+-		const auto is_structured   = AndCondition(
+-		    state,
+-		    Binary(state, spv::OpIEqual, TypeBool(state), oob_bits, ConstantU32(state, 0u)),
+-		    Binary(state, spv::OpINotEqual, TypeBool(state), stride, ConstantU32(state, 0u)));
++		const auto oob_bits           = Binary(state, spv::OpBitwiseAnd, TypeU32(state),
++		                                       state.table_buffer_words[mem.resource],
++		                                       ConstantU32(state, 3u << 28u));
++		const auto is_oob0            = Binary(state, spv::OpIEqual, TypeBool(state), oob_bits, ConstantU32(state, 0u));
++		const auto is_zero_stride     = Binary(state, spv::OpIEqual, TypeBool(state), stride, ConstantU32(state, 0u));
++		const auto is_zero_stride_oob = AndCondition(state, is_oob0, is_zero_stride);
++		const auto is_structured      = AndCondition(
++		    state, is_oob0, Unary(state, spv::OpLogicalNot, TypeBool(state), is_zero_stride));
++		const auto non_structured = Select(state, TypeBool(state), is_zero_stride_oob,
++		                                   ConstantBool(state, false), bound_raw(payload_in_bounds));
+ 		return EmitValueOrDefaultIfCondition(
+-		    state, is_structured, TypeBool(state), bound_raw(payload_in_bounds), [&]() {
++		    state, is_structured, TypeBool(state), non_structured, [&]() {
+ 			    const auto bytes = Binary(state, spv::OpIMul, TypeU32(state), resource.length,
+ 			                              ConstantU32(state, resource.element_bits / 8u));
+ 			    const auto available = Binary(state, spv::OpISub, TypeU32(state), bytes, resource.byte_offset);
+@@ -1838,6 +1841,8 @@ uint32_t LoadRawBuffer(ValueEmitContext& ctx, const IR::Inst& inst, const IR::Me
+ bool UsesRuntimeFormat(const EmitterState& state, const IR::MemoryInfo& mem) {
+ 	return state.program.table_mode && mem.kind == IR::ResourceKind::Buffer && mem.formatted && !mem.typed &&
+ 	       mem.resource < 32u && ((state.program.table_plan.runtime_formats >> mem.resource) & 1u) != 0 &&
++	       mem.resource < state.program.info.buffers.size() &&
++	       state.program.info.buffers[mem.resource].descriptor_format == Prospero::BufferFormat::kInvalid &&
+ 	       mem.resource < state.table_buffer_words.size() && state.table_buffer_words[mem.resource] != 0u;
+ }
+ 
+diff --git a/core/kyty/graphics/host_gpu/renderer/tableXpr.inc b/core/kyty/graphics/host_gpu/renderer/tableXpr.inc
+index 875bd26..902a4df 100644
+--- a/core/kyty/graphics/host_gpu/renderer/tableXpr.inc
++++ b/core/kyty/graphics/host_gpu/renderer/tableXpr.inc
+@@ -40,9 +40,13 @@ bool TableBufferSpecialized(const ShaderRecompiler::IR::BufferResource&
+ 	if (descriptor.OutOfBounds() == 3u)
+ 		packed_stride |= ShaderRecompiler::IR::ExactBufferBounds;
+ 	if (!vector_access) packed_stride = 0u;
+-	const bool any_stride = !swizzle && (specialized.packed_stride & (1u << 14u)) == 0u &&
+-	                        resource.indirect_root == ShaderRecompiler::IR::BufferResource::NoIndirectBuffer &&
+-	                        resource.indirect_resources.empty();
++	const bool direct_buffer =
++	    resource.indirect_root == ShaderRecompiler::IR::BufferResource::NoIndirectBuffer &&
++	    resource.indirect_resources.empty();
++	const bool any_stride = !swizzle && (specialized.packed_stride & (1u << 14u)) == 0u && direct_buffer;
++	const bool dynamic_bounds = any_stride &&
++	                            (specialized.packed_stride & ShaderRecompiler::IR::DynamicBufferBounds) != 0u &&
++	                            !specialized.zero_stride_oob;
+ 	uint32_t ignore_bits = 0u;
+ 	if (any_stride) {
+ 		ignore_bits = 0x3fffu | ShaderRecompiler::IR::ExactBufferBounds;
+@@ -51,12 +55,15 @@ bool TableBufferSpecialized(const ShaderRecompiler::IR::BufferResource&
+ 		}
+ 	}
+ 	const auto stride_bits = ~ignore_bits;
++	const bool scalar_empty_ok =
++	    (!specialized.scalar_empty && direct_buffer) ||
++	    (resource.scalar && feeds_descriptors && descriptor.GetSize() == 0u) == specialized.scalar_empty;
+ 	return (packed_stride & stride_bits) == (specialized.packed_stride & stride_bits) &&
+ 	       (runtime_format ||
+ 	        ((resource.formatted ? descriptor.Format() : Prospero::BufferFormat::kInvalid) == specialized.descriptor_format &&
+ 	         (resource.formatted ? descriptor.DstSelXYZW() : DstSel(4, 5, 6, 7)) == specialized.descriptor_swizzle)) &&
+-	       (vector_access && descriptor.OutOfBounds() == 0u && stride == 0u) == specialized.zero_stride_oob &&
+-	       (resource.scalar && feeds_descriptors && descriptor.GetSize() == 0u) == specialized.scalar_empty;
++	       (dynamic_bounds || (vector_access && descriptor.OutOfBounds() == 0u && stride == 0u) == specialized.zero_stride_oob) &&
++	       scalar_empty_ok;
+ }
+ 
+ const char* TableBufferSpecMismatchReason(const ShaderRecompiler::IR::BufferResource&                 resource,
+@@ -80,9 +87,13 @@ const char* TableBufferSpecMismatchReason(const ShaderRecompiler::IR::BufferReso
+ 	if (descriptor.OutOfBounds() == 3u)
+ 		packed_stride |= ShaderRecompiler::IR::ExactBufferBounds;
+ 	if (!vector_access) packed_stride = 0u;
+-	const bool any_stride = !swizzle && (specialized.packed_stride & (1u << 14u)) == 0u &&
+-	                        resource.indirect_root == ShaderRecompiler::IR::BufferResource::NoIndirectBuffer &&
+-	                        resource.indirect_resources.empty();
++	const bool direct_buffer =
++	    resource.indirect_root == ShaderRecompiler::IR::BufferResource::NoIndirectBuffer &&
++	    resource.indirect_resources.empty();
++	const bool any_stride = !swizzle && (specialized.packed_stride & (1u << 14u)) == 0u && direct_buffer;
++	const bool dynamic_bounds = any_stride &&
++	                            (specialized.packed_stride & ShaderRecompiler::IR::DynamicBufferBounds) != 0u &&
++	                            !specialized.zero_stride_oob;
+ 	uint32_t ignore_bits = 0u;
+ 	if (any_stride) {
+ 		ignore_bits = 0x3fffu | ShaderRecompiler::IR::ExactBufferBounds;
+@@ -91,15 +102,24 @@ const char* TableBufferSpecMismatchReason(const ShaderRecompiler::IR::BufferReso
+ 		}
+ 	}
+ 	const auto stride_bits = ~ignore_bits;
+-	if ((packed_stride & stride_bits) != (specialized.packed_stride & stride_bits)) return "blocks: V# stride/oob";
++	if ((packed_stride & stride_bits) != (specialized.packed_stride & stride_bits)) {
++		if (((packed_stride ^ specialized.packed_stride) & (1u << 14u)) != 0u) return "blocks: V# swizzle";
++		if (((packed_stride ^ specialized.packed_stride) & (1u << 20u)) != 0u) return "blocks: V# add_tid";
++		if ((specialized.packed_stride & ShaderRecompiler::IR::DynamicBufferBounds) == 0u &&
++		    (packed_stride & ShaderRecompiler::IR::StructuredBufferBounds) != 0u)
++			return "blocks: V# no_dyn_bounds";
++		return "blocks: V# stride/oob";
++	}
+ 	if (!runtime_format &&
+ 	    ((resource.formatted ? descriptor.Format() : Prospero::BufferFormat::kInvalid) != specialized.descriptor_format ||
+ 	     (resource.formatted ? descriptor.DstSelXYZW() : DstSel(4, 5, 6, 7)) != specialized.descriptor_swizzle))
+ 		return "blocks: V# format/swizzle";
+-	if ((vector_access && descriptor.OutOfBounds() == 0u && stride == 0u) != specialized.zero_stride_oob)
++	if (!dynamic_bounds && (vector_access && descriptor.OutOfBounds() == 0u && stride == 0u) != specialized.zero_stride_oob)
+ 		return "blocks: V# zero_stride_oob";
+-	if ((resource.scalar && feeds_descriptors && descriptor.GetSize() == 0u) != specialized.scalar_empty)
+-		return "blocks: V# scalar_empty";
++	const bool scalar_empty_ok =
++	    (!specialized.scalar_empty && direct_buffer) ||
++	    (resource.scalar && feeds_descriptors && descriptor.GetSize() == 0u) == specialized.scalar_empty;
++	if (!scalar_empty_ok) return "blocks: V# scalar_empty";
+ 	return "blocks: V# spec other";
+ }
+ 
+@@ -2758,16 +2778,21 @@ void RenderExecutor::TableStore(CommandBuffer& buffer, const DrawRenderState& st
+ 					result.buffers[i].descriptor_format  = Prospero::BufferFormat::kInvalid;
+ 					result.buffers[i].descriptor_swizzle = DstSel(4, 5, 6, 7);
+ 				}
+-				if (i < plan.info.buffers.size() && i < plan.buffer_vector_access.size() &&
+-				    plan.buffer_vector_access[i] != 0u) {
+-					const auto& base    = plan.info.buffers[i];
+-					const bool  swizzle = (result.buffers[i].packed_stride & (1u << 14u)) != 0u;
+-					const bool  add_tid = (result.buffers[i].packed_stride & (1u << 20u)) != 0u;
+-					if (!swizzle && !add_tid && !result.buffers[i].zero_stride_oob &&
+-					    base.indirect_root == ShaderRecompiler::IR::BufferResource::NoIndirectBuffer &&
+-					    base.indirect_resources.empty()) {
+-						result.buffers[i].packed_stride =
+-						    ShaderRecompiler::IR::RuntimeBufferStride | ShaderRecompiler::IR::DynamicBufferBounds;
++				if (i < plan.info.buffers.size()) {
++					const auto& base          = plan.info.buffers[i];
++					const bool  direct_buffer = base.indirect_root == ShaderRecompiler::IR::BufferResource::NoIndirectBuffer &&
++					                           base.indirect_resources.empty();
++					if (direct_buffer) {
++						result.buffers[i].scalar_empty = false;
++						if (i < plan.buffer_vector_access.size() && plan.buffer_vector_access[i] != 0u) {
++							const bool swizzle = (result.buffers[i].packed_stride & (1u << 14u)) != 0u;
++							const bool add_tid = (result.buffers[i].packed_stride & (1u << 20u)) != 0u;
++							if (!swizzle && !add_tid) {
++								result.buffers[i].packed_stride =
++								    ShaderRecompiler::IR::RuntimeBufferStride | ShaderRecompiler::IR::DynamicBufferBounds;
++								result.buffers[i].zero_stride_oob = false;
++							}
++						}
+ 					}
+ 				}
+ 			}
